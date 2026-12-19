@@ -101,12 +101,13 @@ fun MainScreen(
     onToggleTheme: (Boolean) -> Unit = {},
     onQuickImportBackup: () -> Unit,
     installedFromBackup: List<String> = emptyList(),
-    onSendRepoCommand: (AccountRecord, String) -> Unit = { _, _ -> },
+    onSendRepoCommand: (List<AccountRecord>, String) -> Unit = { _, _ -> },
     groups: List<GroupRecord> = emptyList(),
     groupSending: Boolean = false,
     onCreateGroup: (String, List<String>) -> Unit = { _, _ -> },
     onDeleteGroup: (GroupRecord) -> Unit = {},
-    onSendGroupMessage: (GroupRecord, String) -> Unit = { _, _ -> },
+    onSendGroupMessage: (GroupRecord, String, List<String>, String, Int) -> Unit =
+        { _, _, _, _, _ -> },
     onSaveProxy: (AccountRecord, String?, Boolean) -> Unit = { _, _, _ -> },
     onTestProxy: (AccountRecord, org.museswitcher.android.data.ProxySpec, (String) -> Unit) -> Unit =
         { _, _, cb -> cb("Tes proxy tidak tersedia.") },
@@ -289,13 +290,6 @@ fun MainScreen(
                     }
                     Spacer(Modifier.height(8.dp))
                     OutlinedButton(
-                        onClick = onOpenSettings,
-                        modifier = Modifier.fillMaxWidth(),
-                    ) {
-                        Text("Pengaturan")
-                    }
-                    Spacer(Modifier.height(8.dp))
-                    OutlinedButton(
                         onClick = { showProxyVpnMenu.value = true },
                         modifier = Modifier.fillMaxWidth().shadow(3.dp, RoundedCornerShape(12.dp)),
                         colors = ButtonDefaults.outlinedButtonColors(
@@ -373,9 +367,9 @@ fun MainScreen(
                             activeAccountId = activeAccountId,
                             installedFromBackup = installedFromBackup,
                             onDismiss = { showRepoMenu.value = false },
-                            onSend = { acc, perintah ->
+                            onSend = { daftarAgent, perintah ->
                                 showRepoMenu.value = false
-                                onSendRepoCommand(acc, perintah)
+                                onSendRepoCommand(daftarAgent, perintah)
                             },
                         )
                     }
@@ -686,6 +680,21 @@ private fun DrawerAccountCard(
             }
         }
 
+        Spacer(Modifier.height(8.dp))
+        UsageStatusBar(
+            label = "Weekly",
+            sisaPercent = account.quota?.remainingPercent,
+            kosongText = "belum kebaca",
+            warnaIsi = MaterialTheme.colorScheme.primary,
+        )
+        Spacer(Modifier.height(5.dp))
+        UsageStatusBar(
+            label = "Bonus",
+            sisaPercent = account.quota?.extraRemainingPercent,
+            kosongText = "bonus belum kebaca",
+            warnaIsi = AtelierWarn,
+        )
+
         if (isActive) {
             Spacer(Modifier.height(6.dp))
             Row(
@@ -712,6 +721,73 @@ private fun DrawerAccountCard(
                         modifier = Modifier.size(16.dp),
                     )
                 }
+            }
+        }
+    }
+}
+
+/**
+ * Bar status usage di kartu akun sidebar (permintaan Baginda Raja
+ * 2026-12-20: bar Weekly + Bonus, bukan cuma teks sisa %).
+ * Isi bar = sisa persen dari data subscription bridge; bila data belum
+ * ada bar kosong + teks jujur, angka tidak dikarang.
+ */
+@Composable
+private fun UsageStatusBar(
+    label: String,
+    sisaPercent: Int?,
+    kosongText: String,
+    warnaIsi: Color,
+) {
+    val sisa = sisaPercent?.coerceIn(0, 100)
+    Column(modifier = Modifier.fillMaxWidth()) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Text(
+                text = label,
+                style = MaterialTheme.typography.labelSmall,
+                fontWeight = FontWeight.SemiBold,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+            Text(
+                text = if (sisa != null) "Sisa $sisa%" else kosongText,
+                style = MaterialTheme.typography.labelSmall,
+                color = if (sisa != null && sisa <= 15) AtelierDanger
+                    else MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+        }
+        Spacer(Modifier.height(3.dp))
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(6.dp)
+                .clip(RoundedCornerShape(99.dp))
+                .background(MaterialTheme.colorScheme.surfaceContainerHighest)
+                .border(
+                    0.5.dp,
+                    MaterialTheme.colorScheme.outline.copy(alpha = 0.5f),
+                    RoundedCornerShape(99.dp),
+                ),
+        ) {
+            if (sisa != null && sisa > 0) {
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth(sisa / 100f)
+                        .height(6.dp)
+                        .clip(RoundedCornerShape(99.dp))
+                        .background(
+                            Brush.horizontalGradient(
+                                listOf(
+                                    if (sisa <= 15) AtelierDanger else warnaIsi,
+                                    if (sisa <= 15) AtelierDanger
+                                        else warnaIsi.copy(alpha = 0.65f),
+                                )
+                            )
+                        ),
+                )
             }
         }
     }

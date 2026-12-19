@@ -229,7 +229,25 @@ class MainActivity : ComponentActivity() {
             onInstalledUpdate = { accId, items ->
                 val current = appState.accounts.firstOrNull { it.id == accId }
                 if (current != null && items.isNotEmpty() && items != current.installedItems) {
-                    mutateAccount(accId) { it.copy(installedItems = items) }
+                    mutateAccount(accId) {
+                        it.copy(
+                            installedItems = items,
+                            installedStatus = "berhasil: ${items.size} repo/skill terbaca dari halaman akun ini",
+                            installedStatusAtMs = System.currentTimeMillis(),
+                        )
+                    }
+                }
+            },
+            onInstalledStatus = { accId, state, reason ->
+                val current = appState.accounts.firstOrNull { it.id == accId }
+                val teks = if (reason.isBlank()) state else "$state: $reason"
+                val sekarang = System.currentTimeMillis()
+                if (current != null &&
+                    (teks != current.installedStatus || sekarang - current.installedStatusAtMs > 60000)
+                ) {
+                    mutateAccount(accId) {
+                        it.copy(installedStatus = teks, installedStatusAtMs = sekarang)
+                    }
                 }
             },
             onIdentityStatus = { accId, state, reason ->
@@ -368,6 +386,9 @@ class MainActivity : ComponentActivity() {
                                     "Usage mingguan ${aktif.alias}: sisa " +
                                         "${aktif.quota.remainingPercent}%" +
                                         (aktif.quota.resetText?.let { ", " + it.lowercase() } ?: "") +
+                                        ". " + (aktif.quota.extraRemainingPercent?.let {
+                                            "Bonus sisa $it%."
+                                        } ?: "Bonus belum kebaca dari data subscription akun ini.") +
                                         (aktif.usageStatus?.let { " ($it)" } ?: "")
                                 aktif.usageStatus != null ->
                                     "Akun ${aktif.alias}: ${aktif.usageStatus}"
@@ -446,20 +467,41 @@ class MainActivity : ComponentActivity() {
                             persist(appState.copy(groups = appState.groups.filter { it.id != grup.id }))
                             showMessage("Grup ${grup.name} dihapus")
                         },
-                        onSendGroupMessage = { grup, pesan -> sendGroupMessage(grup, pesan) },
+                        onSendGroupMessage = { grup, pesan, target, mode, ronde ->
+                            sendGroupMessage(grup, pesan, target, mode, ronde)
+                        },
                         installedFromBackup = backupInstalledNames(),
-                        onSendRepoCommand = { acc, perintah ->
-                            selectAccount(acc)
+                        onSendRepoCommand = { daftarAgent, perintah ->
                             scope.launch { drawerState.close() }
-                            showMessage("Mengirim perintah ke ${acc.alias}…")
-                            webViewPool.sendChatText(acc.id, perintah) { hasil ->
+                            if (daftarAgent.isNotEmpty()) {
                                 showMessage(
-                                    when (hasil) {
-                                        "terkirim" -> "Perintah terkirim ke ${acc.alias}"
-                                        "terisi" -> "Perintah terisi di kolom chat ${acc.alias}, tinggal tap kirim"
-                                        else -> "Kolom chat ${acc.alias} tidak ketemu, coba lagi sesudah halaman termuat"
-                                    }
+                                    "Mengirim perintah ke ${daftarAgent.size} agent: " +
+                                        daftarAgent.joinToString(", ") { it.alias } + "…"
                                 )
+                                val akunSemula = appState.accounts.firstOrNull {
+                                    it.id == appState.activeAccountId
+                                }
+                                fun kirimBerikutnya(indeks: Int) {
+                                    if (indeks >= daftarAgent.size) {
+                                        if (akunSemula != null) selectAccount(akunSemula)
+                                        showMessage("Kirim perintah repo selesai ke ${daftarAgent.size} agent")
+                                        return
+                                    }
+                                    val acc = daftarAgent[indeks]
+                                    selectAccount(acc)
+                                    webViewPool.sendChatText(acc.id, perintah) { hasil ->
+                                        showMessage(
+                                            when (hasil) {
+                                                "terkirim" -> "Perintah terkirim ke ${acc.alias}"
+                                                "terisi" -> "Perintah terisi di kolom chat ${acc.alias}, tinggal tap kirim"
+                                                else -> "Kolom chat ${acc.alias} tidak ketemu, coba lagi sesudah halaman termuat"
+                                            }
+                                        )
+                                        android.os.Handler(android.os.Looper.getMainLooper())
+                                            .postDelayed({ kirimBerikutnya(indeks + 1) }, 1500)
+                                    }
+                                }
+                                kirimBerikutnya(0)
                             }
                         },
                         onQuickImportBackup = {
@@ -608,54 +650,202 @@ class MainActivity : ComponentActivity() {
     }
 
     /**
-     * Siaran grup ala Diehao: pesan yang sama dikirim ke chat tiap anggota
-     * satu-satu (jeda wajar), balasan tiap agent dipanen masuk transkrip.
-     * Sesudah selesai kembali ke akun semula.
+     * Grup ala Diehao asli (dirapikan 2026-12-20): mode Paralel, Review,
+     * A2A Relay, Commander 1-3 ronde; target Auto/@mention/Pilih sudah
+     * diresolusi UI jadi daftar agent. Android: diteruskan satu-satu
+     * lewat WebView tiap agent (bukan bersamaan beneran), balasan dipanen
+     * masuk ruang chat grup berlabel nama agent. Selesai: kembali ke
+     * akun semula.
      */
-    private fun sendGroupMessage(grup: GroupRecord, pesan: String) {
+    private fun sendGroupMessage(
+        grup: GroupRecord,
+        pesan: String,
+        targetIds: List<String>,
+        mode: String,
+        ronde: Int,
+    ) {
         if (groupSending) return
         val anggota = appState.accounts.filter { it.id in grup.memberIds }
-        if (anggota.isEmpty()) {
+        val target = anggota.filter { it.id in targetIds }
+            .ifEmpty { anggota }
+        if (target.isEmpty()) {
             showMessage("Grup ${grup.name} tidak punya anggota yang masih ada")
             return
         }
         groupSending = true
+        val labelMode = when (mode) {
+            "review" -> "Review"
+            "a2a_relay" -> "A2A Relay"
+            "commander" -> "Commander"
+            else -> "Paralel"
+        }
         appendGroupMessage(grup.id, "Saya", pesan)
+        appendGroupMessage(
+            grup.id, "Sistem",
+            "Mode $labelMode ke ${target.joinToString(", ") { it.alias }}. " +
+                "Diteruskan satu-satu, balasan masuk di sini.",
+        )
         val akunSemula = appState.accounts.firstOrNull { it.id == appState.activeAccountId }
-        fun kirimBerikutnya(indeks: Int) {
-            if (indeks >= anggota.size) {
-                groupSending = false
-                if (akunSemula != null) selectAccount(akunSemula)
-                showMessage("Siaran grup ${grup.name} selesai")
-                return
-            }
-            val akun = anggota[indeks]
+        val handler = android.os.Handler(android.os.Looper.getMainLooper())
+
+        fun selesai() {
+            groupSending = false
+            if (akunSemula != null) selectAccount(akunSemula)
+            showMessage("Grup ${grup.name} ($labelMode) selesai")
+        }
+
+        // Kirim satu prompt ke satu agent, panen balasan, callback teksnya.
+        fun kirimKe(akun: AccountRecord, prompt: String, lanjut: (String) -> Unit) {
             selectAccount(akun)
-            webViewPool.sendChatText(akun.id, pesan) { hasil ->
+            webViewPool.sendChatText(akun.id, prompt) { hasil ->
                 when (hasil) {
-                    "terkirim" -> webViewPool.harvestReply(akun.id, pesan) { balasan ->
+                    "terkirim" -> webViewPool.harvestReply(akun.id, prompt) { balasan ->
                         appendGroupMessage(grup.id, akun.alias, balasan)
-                        android.os.Handler(android.os.Looper.getMainLooper())
-                            .postDelayed({ kirimBerikutnya(indeks + 1) }, 2000)
+                        handler.postDelayed({ lanjut(balasan) }, 1500)
                     }
                     "terisi" -> {
-                        appendGroupMessage(
-                            grup.id, akun.alias,
-                            "Pesan terisi di kolom chat tapi belum terkirim. Buka akun ini untuk mengirim sendiri.",
-                        )
-                        kirimBerikutnya(indeks + 1)
+                        val teks = "Pesan terisi di kolom chat tapi belum terkirim. " +
+                            "Buka akun ini untuk mengirim sendiri."
+                        appendGroupMessage(grup.id, akun.alias, teks)
+                        lanjut("")
                     }
                     else -> {
-                        appendGroupMessage(
-                            grup.id, akun.alias,
-                            "Kolom chat tidak ketemu. Akun mungkin belum login atau halaman berubah.",
-                        )
-                        kirimBerikutnya(indeks + 1)
+                        val teks = "Kolom chat tidak ketemu. Akun mungkin belum login " +
+                            "atau halaman berubah."
+                        appendGroupMessage(grup.id, akun.alias, teks)
+                        lanjut("")
                     }
                 }
             }
         }
-        kirimBerikutnya(0)
+
+        // Jalankan daftar langkah (agent, prompt) berurutan, kumpulkan balasan.
+        fun jalankan(
+            langkah: List<Pair<AccountRecord, String>>,
+            indeks: Int,
+            hasil: MutableMap<String, String>,
+            tuntas: (Map<String, String>) -> Unit,
+        ) {
+            if (indeks >= langkah.size) {
+                tuntas(hasil)
+                return
+            }
+            val (akun, prompt) = langkah[indeks]
+            kirimKe(akun, prompt) { balasan ->
+                if (balasan.isNotBlank()) hasil[akun.id] = balasan
+                jalankan(langkah, indeks + 1, hasil, tuntas)
+            }
+        }
+
+        fun ringkasJawaban(hasil: Map<String, String>, kecualiId: String? = null): String =
+            target.filter { it.id != kecualiId && !hasil[it.id].isNullOrBlank() }
+                .joinToString("\n\n") { "[${it.alias}]\n${hasil[it.id]}" }
+
+        when (mode) {
+            "review" -> {
+                jalankan(target.map { it to pesan }, 0, mutableMapOf()) { tahap1 ->
+                    if (target.size < 2 || tahap1.isEmpty()) {
+                        selesai()
+                    } else {
+                        appendGroupMessage(
+                            grup.id, "Sistem",
+                            "Tahap review: tiap agent meninjau jawaban agent lain.",
+                        )
+                        val langkahReview = target.map { akun ->
+                            akun to ("Di grup chat, pertanyaan awalnya: \"$pesan\"\n\n" +
+                                "Jawaban agent lain:\n${ringkasJawaban(tahap1, akun.id)}\n\n" +
+                                "Tinjau jawaban-jawaban itu: mana yang benar/kuat, mana yang " +
+                                "lemah atau keliru, lalu beri kesimpulan terbaikmu. Singkat dan jelas.")
+                        }
+                        jalankan(langkahReview, 0, mutableMapOf()) { selesai() }
+                    }
+                }
+            }
+            "a2a_relay" -> {
+                fun estafet(indeks: Int, jawabanSebelumnya: String, dariAlias: String) {
+                    if (indeks >= target.size) {
+                        selesai()
+                        return
+                    }
+                    val akun = target[indeks]
+                    val prompt = if (indeks == 0) {
+                        pesan
+                    } else {
+                        "Di grup chat, pertanyaan awalnya: \"$pesan\"\n\n" +
+                            "Agent sebelumnya ($dariAlias) menjawab:\n$jawabanSebelumnya\n\n" +
+                            "Lanjutkan estafet ini: verifikasi, lengkapi yang kurang, " +
+                            "koreksi kalau ada yang keliru. Singkat dan jelas."
+                    }
+                    kirimKe(akun, prompt) { balasan ->
+                        estafet(
+                            indeks + 1,
+                            balasan.ifBlank { jawabanSebelumnya },
+                            akun.alias,
+                        )
+                    }
+                }
+                estafet(0, "", "")
+            }
+            "commander" -> {
+                val commander = target.first()
+                val pekerja = target.drop(1)
+                if (pekerja.isEmpty()) {
+                    jalankan(listOf(commander to pesan), 0, mutableMapOf()) { selesai() }
+                } else {
+                    val totalRonde = ronde.coerceIn(1, 3)
+                    fun satuRonde(nomor: Int, kesimpulanSebelumnya: String) {
+                        appendGroupMessage(
+                            grup.id, "Sistem",
+                            "Commander ${commander.alias} membagi tugas" +
+                                if (totalRonde > 1) " (ronde $nomor/$totalRonde)." else ".",
+                        )
+                        val promptBagi = "Kamu Commander di grup chat. Tugas dari pengguna: " +
+                            "\"$pesan\"" +
+                            if (kesimpulanSebelumnya.isNotBlank()) {
+                                "\n\nKesimpulan ronde sebelumnya:\n$kesimpulanSebelumnya\n" +
+                                    "Perdalam/perbaiki dari situ."
+                            } else {
+                                ""
+                            } +
+                            "\n\nAnggota tim: ${pekerja.joinToString(", ") { it.alias }}. " +
+                            "Bagi tugas ini jadi sub-tugas jelas per anggota. " +
+                            "Tulis pembagiannya singkat."
+                        kirimKe(commander, promptBagi) { pembagian ->
+                            val langkahKerja = pekerja.map { akun ->
+                                akun to ("Di grup chat, tugas awal: \"$pesan\"\n\n" +
+                                    "Pembagian tugas dari Commander ${commander.alias}:\n" +
+                                    "$pembagian\n\nKerjakan bagianmu (${akun.alias}) " +
+                                    "sebaik mungkin. Singkat dan jelas.")
+                            }
+                            jalankan(langkahKerja, 0, mutableMapOf()) { hasilKerja ->
+                                appendGroupMessage(
+                                    grup.id, "Sistem",
+                                    "Commander ${commander.alias} menyimpulkan.",
+                                )
+                                val promptSimpul = "Kamu Commander di grup chat. Tugas awal: " +
+                                    "\"$pesan\"\n\nHasil kerja anggota:\n" +
+                                    "${ringkasJawaban(hasilKerja)}\n\n" +
+                                    "Susun kesimpulan akhir terbaik dari hasil itu. " +
+                                    "Singkat dan jelas."
+                                kirimKe(commander, promptSimpul) { kesimpulan ->
+                                    if (nomor < totalRonde) {
+                                        satuRonde(nomor + 1, kesimpulan)
+                                    } else {
+                                        selesai()
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    satuRonde(1, "")
+                }
+            }
+            else -> {
+                // Paralel: semua target jawab pertanyaan yang sama,
+                // tanpa melihat jawaban agent lain.
+                jalankan(target.map { it to pesan }, 0, mutableMapOf()) { selesai() }
+            }
+        }
     }
 
     private fun mutateAccount(accountId: String, transform: (AccountRecord) -> AccountRecord) {

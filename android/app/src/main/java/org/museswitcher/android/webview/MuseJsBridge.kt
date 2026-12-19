@@ -28,6 +28,7 @@ class MuseJsBridge(
     private val onInstalledUpdate: (accountId: String, items: List<String>) -> Unit = { _, _ -> },
     private val onIdentityStatus: (accountId: String, state: String, reason: String) -> Unit = { _, _, _ -> },
     private val onUsageStatus: (accountId: String, state: String, reason: String) -> Unit = { _, _, _ -> },
+    private val onInstalledStatus: (accountId: String, state: String, reason: String) -> Unit = { _, _, _ -> },
 ) {
     companion object {
         const val WEB_MESSAGE_OBJ = "MuseAndroidBridge"
@@ -108,6 +109,14 @@ class MuseJsBridge(
                     val reason = obj["reason"]?.jsonPrimitive?.content?.trim()?.take(160).orEmpty()
                     if (state != null) {
                         mainHandler.post { onUsageStatus(accountId, state, reason) }
+                    }
+                }
+                "installedStatus" -> {
+                    val state = obj["state"]?.jsonPrimitive?.content
+                        ?.takeIf { it == "berhasil" || it == "gagal" || it == "mencoba" }
+                    val reason = obj["reason"]?.jsonPrimitive?.content?.trim()?.take(160).orEmpty()
+                    if (state != null) {
+                        mainHandler.post { onInstalledStatus(accountId, state, reason) }
                     }
                 }
                 "autoApproved" -> {

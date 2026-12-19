@@ -54,6 +54,7 @@ class ProfileWebViewPool(
     private val onInstalledUpdate: (accountId: String, items: List<String>) -> Unit = { _, _ -> },
     private val onIdentityStatus: (accountId: String, state: String, reason: String) -> Unit = { _, _, _ -> },
     private val onUsageStatus: (accountId: String, state: String, reason: String) -> Unit = { _, _, _ -> },
+    private val onInstalledStatus: (accountId: String, state: String, reason: String) -> Unit = { _, _, _ -> },
     private val onProxyStatus: (accountId: String, status: String) -> Unit = { _, _ -> },
 ) {
     companion object {
@@ -516,6 +517,7 @@ class ProfileWebViewPool(
             onInstalledUpdate = onInstalledUpdate,
             onIdentityStatus = onIdentityStatus,
             onUsageStatus = onUsageStatus,
+            onInstalledStatus = onInstalledStatus,
         ).attachTo(wv)
 
         // Suntik bridge sejak document-start supaya fetch subscription/usage

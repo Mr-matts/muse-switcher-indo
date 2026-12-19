@@ -109,7 +109,10 @@
     reportQuotaSafe(obj);
     try { localStorage.setItem("__muse_cached_quota_indo__", JSON.stringify(obj)); } catch (_) {}
     reportUsageStatus("berhasil", "sisa " + obj.remainingPercent + "%" +
-      (obj.resetText ? ", " + obj.resetText.toLowerCase() : ""));
+      (obj.resetText ? ", " + obj.resetText.toLowerCase() : "") +
+      (typeof obj.extraRemainingPercent === "number"
+        ? ", bonus sisa " + obj.extraRemainingPercent + "%"
+        : ", bonus belum kebaca dari data subscription"));
   }
 
   let lastUsageStatusKey = "";
@@ -170,10 +173,42 @@
       if (!extra.resetText && typeof s.statusSubtitle === "string" && s.statusSubtitle.trim()) {
         extra.resetText = s.statusSubtitle.trim().slice(0, 64);
       }
-      const topupBal = typeof s.topupBalance === "number" ? s.topupBalance : s.topup_balance;
-      const topupTot = typeof s.topupTotal === "number" ? s.topupTotal : s.topup_total;
-      if (typeof topupTot === "number" && topupTot > 0 && typeof topupBal === "number") {
-        extra.extraRemainingPercent = clampPct((topupBal / topupTot) * 100);
+      // Bonus = saldo topup/extra di data subscription (indo.6: nama
+      // field diperluas, tetap hanya angka asli dari API, tidak dikarang).
+      const bonusSumber = [s, u,
+        (s.bonus && typeof s.bonus === "object") ? s.bonus : null,
+        (s.topup && typeof s.topup === "object") ? s.topup : null,
+        (s.extra && typeof s.extra === "object") ? s.extra : null,
+        (u.bonus && typeof u.bonus === "object") ? u.bonus : null,
+      ].filter(Boolean);
+      for (const bs of bonusSumber) {
+        if (typeof extra.extraRemainingPercent === "number") break;
+        const bal = [bs.topupBalance, bs.topup_balance, bs.bonusBalance,
+          bs.bonus_balance, bs.extraBalance, bs.extra_balance,
+          bs.balance, bs.remaining, bs.remainingBalance, bs.remaining_balance]
+          .find((v) => typeof v === "number" && Number.isFinite(v));
+        const tot = [bs.topupTotal, bs.topup_total, bs.bonusTotal,
+          bs.bonus_total, bs.extraTotal, bs.extra_total,
+          bs.total, bs.limit, bs.granted, bs.grantedTotal, bs.granted_total]
+          .find((v) => typeof v === "number" && Number.isFinite(v));
+        if (typeof tot === "number" && tot > 0 && typeof bal === "number") {
+          extra.extraRemainingPercent = clampPct((bal / tot) * 100);
+          break;
+        }
+        const pctSisa = [bs.remainingPercent, bs.remaining_percent,
+          bs.bonusRemainingPercent, bs.bonus_remaining_percent,
+          bs.extraRemainingPercent, bs.extra_remaining_percent]
+          .find((v) => typeof v === "number" && Number.isFinite(v));
+        if (typeof pctSisa === "number") {
+          extra.extraRemainingPercent = clampPct(pctSisa);
+          break;
+        }
+        const pctPakai = [bs.percentUsed, bs.percent_used, bs.usedPercent,
+          bs.used_percent].find((v) => typeof v === "number" && Number.isFinite(v));
+        // percentUsed di objek bonus/topup saja (bukan usage utama s/u)
+        if (bs !== s && bs !== u && typeof pctPakai === "number") {
+          extra.extraRemainingPercent = clampPct(100 - pctPakai);
+        }
       }
       if (u.state === "UNLIMITED") {
         reportUsage(0, extra);
@@ -243,13 +278,8 @@
         }
       }
     }
-    if (installedNames.size) {
-      const daftar = Array.from(installedNames).slice(0, 100);
-      const key = daftar.join("|");
-      if (key !== lastInstalledKey) {
-        lastInstalledKey = key;
-        postBridge({ type: "installed", items: daftar });
-      }
+    if (installedNames.size && typeof kirimInstalled === "function") {
+      kirimInstalled();
     }
     const keys = Object.keys(node);
     for (let i = 0; i < keys.length && i < 40; i++) {
@@ -260,7 +290,7 @@
     }
   }
 
-  const INSPECT_HINT_RE = /percent_used|percentUsed|quota_status|quotaStatus|usage_row_value_label|usageRowValueLabel|topup_balance|topupBalance|remaining_credits|credit_balance|out_of_credits|avatar_url|avatarUrl|profile_picture|photo_url|subscription|installed_skills|installedSkills|installed_plugins|installedPlugins/i;
+  const INSPECT_HINT_RE = /percent_used|percentUsed|quota_status|quotaStatus|usage_row_value_label|usageRowValueLabel|topup_balance|topupBalance|bonus_balance|bonusBalance|extra_balance|extraBalance|remaining_credits|credit_balance|out_of_credits|avatar_url|avatarUrl|profile_picture|photo_url|subscription|installed_skills|installedSkills|installed_plugins|installedPlugins/i;
 
   function inspectText(txt) {
     if (typeof txt !== "string" || txt.length < 2 || txt.length > 400000) return;
@@ -832,6 +862,99 @@
     } catch (_) {}
   }
 
+  // ---- Scrape daftar repo/skill terpasang per akun (indo.6) ----
+  // Permintaan Baginda Raja 2026-12-20: menu Repo meng-scrape daftar
+  // repo/skill dari halaman tiap akun agent, dikelompokkan per akun.
+  // Sumber: (1) data API halaman (inspectNode -> installedNames),
+  // (2) DOM yang tampil: tautan GitHub di sidebar/nav + daftar di bawah
+  // judul Skill/Plugin/Repo. Kosong = status jujur, isi tidak dikarang.
+  let lastInstalledStatusKey = "";
+  let installedScanLastAt = 0;
+  function reportInstalledStatus(state, reason) {
+    try {
+      const key = state + "|" + (reason || "");
+      if (key === lastInstalledStatusKey) return;
+      lastInstalledStatusKey = key;
+      postBridge({ type: "installedStatus", state: state, reason: reason || "" });
+    } catch (_) {}
+  }
+  function kirimInstalled() {
+    if (!installedNames.size) return false;
+    const daftar = Array.from(installedNames).slice(0, 100);
+    const key = daftar.join("|");
+    if (key !== lastInstalledKey) {
+      lastInstalledKey = key;
+      postBridge({ type: "installed", items: daftar });
+    }
+    reportInstalledStatus("berhasil",
+      daftar.length + " repo/skill terbaca dari halaman akun ini");
+    return true;
+  }
+  function scrapeInstalledDom() {
+    try {
+      // Tautan GitHub yang tampil di sidebar/nav/aside halaman akun ini
+      const wadahNav = document.querySelectorAll(
+        'nav, aside, [role="navigation"], [class*="sidebar" i], [class*="drawer" i]');
+      wadahNav.forEach((w) => {
+        w.querySelectorAll('a[href*="github.com/"]').forEach((a) => {
+          if (!isVisible(a)) return;
+          const m = (a.href || "").match(/github\.com\/([\w.-]+)\/([\w.-]+)/i);
+          if (m && !/^(login|join|settings|features|about|pricing)$/i.test(m[1])) {
+            installedNames.add(m[1] + "/" + m[2].replace(/\.git$/, ""));
+          }
+        });
+      });
+      // Daftar item di bawah judul Skill/Plugin/Repo/Extension yang tampil
+      const judulRe = /^(skills?|plugins?|repos?|repositories|extensions?|installed|terpasang)$/i;
+      document.querySelectorAll("h1,h2,h3,h4,[role='heading']").forEach((h) => {
+        if (!isVisible(h)) return;
+        const ht = (h.innerText || h.textContent || "").trim();
+        if (!judulRe.test(ht)) return;
+        let wadah = h.parentElement;
+        for (let d = 0; d < 3 && wadah; d++) {
+          const item = wadah.querySelectorAll(
+            'li, [role="listitem"], a[href], button');
+          let ketemu = 0;
+          item.forEach((el) => {
+            if (el === h || !isVisible(el)) return;
+            const t = (el.innerText || el.textContent || "").trim()
+              .split("\n")[0].trim();
+            if (t.length >= 2 && t.length <= 80 && !judulRe.test(t) &&
+                !/^(tambah|add|baru|new|lihat|see|semua|all|atur|manage|pengaturan|settings)$/i.test(t)) {
+              installedNames.add(t);
+              ketemu++;
+            }
+          });
+          if (ketemu) break;
+          wadah = wadah.parentElement;
+        }
+      });
+      // Elemen berlabel skill/plugin/repo (data-testid / aria-label)
+      document.querySelectorAll(
+        '[data-testid*="skill" i], [data-testid*="plugin" i]').forEach((el) => {
+        if (!isVisible(el)) return;
+        const t = ((el.getAttribute("aria-label") || el.innerText ||
+          el.textContent || "").trim()).split("\n")[0].trim();
+        if (t.length >= 2 && t.length <= 80) installedNames.add(t);
+      });
+    } catch (_) {}
+  }
+  function scanInstalled(isLogin) {
+    const now = Date.now();
+    if (now - installedScanLastAt < 15000) return;
+    installedScanLastAt = now;
+    if (isLogin) {
+      reportInstalledStatus("gagal",
+        "belum kebaca, akun belum login — buka akunnya dulu");
+      return;
+    }
+    scrapeInstalledDom();
+    if (!kirimInstalled()) {
+      reportInstalledStatus("gagal",
+        "belum kebaca, halaman akun ini tidak menampilkan daftar repo/skill — buka akunnya dulu");
+    }
+  }
+
   function scanPage() {
     try {
       if (!document.body) return;
@@ -865,6 +988,7 @@
         maybeAuthCheck(isLogin);
         refreshBackendQuota(false);
       }
+      scanInstalled(isLogin);
       // Avatar dicoba walau heuristik login ragu (indo.2: gerbang ini
       // bisa mematikan probe selamanya); hanya halaman login/auth asli
       // yang dilewati.

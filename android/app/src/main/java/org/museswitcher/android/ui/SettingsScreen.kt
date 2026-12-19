@@ -178,6 +178,19 @@ fun SettingsScreen(
                     checked = settings.autoApproveEnabled,
                     onCheckedChange = { onUpdateSettings(settings.copy(autoApproveEnabled = it)) },
                 )
+                Text(
+                    text = if (settings.autoApproveEnabled) {
+                        "Status: auto-approve NYALA untuk akun yang dibuka. " +
+                            "Kartu izin alat di halaman Muse diklik otomatis; " +
+                            "izin akun/pembayaran tidak pernah diloloskan."
+                    } else {
+                        "Status: auto-approve MATI. Nyalakan toggle di atas " +
+                            "biar kartu izin alat diklik otomatis."
+                    },
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.padding(top = 6.dp),
+                )
                 if (settings.autoApproveEnabled) {
                     HorizontalDivider(modifier = Modifier.padding(vertical = 8.dp), thickness = 0.5.dp)
                     SettingsToggleRow(

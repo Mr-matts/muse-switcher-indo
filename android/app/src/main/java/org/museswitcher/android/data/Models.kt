@@ -50,6 +50,9 @@ data class AccountRecord(
     val avatarUrl: String? = null,
     /** Repo/skill/plugin terpasang yang terbaca dari halaman Muse akun ini. */
     val installedItems: List<String> = emptyList(),
+    /** Status scrape daftar repo/skill akun ini: berhasil/belum kebaca + sebab. */
+    val installedStatus: String? = null,
+    val installedStatusAtMs: Long = 0,
     /** Status ambil foto profil terakhir: berhasil/gagal/mencoba + sebab. */
     val avatarStatus: String? = null,
     val avatarStatusAtMs: Long = 0,
