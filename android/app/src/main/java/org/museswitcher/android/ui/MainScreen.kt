@@ -73,7 +73,6 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
 import org.museswitcher.android.R
 import org.museswitcher.android.data.AccountRecord
-import org.museswitcher.android.data.GroupRecord
 import org.museswitcher.android.ui.theme.AtelierDanger
 import org.museswitcher.android.ui.theme.AtelierOnline
 import org.museswitcher.android.ui.theme.AtelierPrimaryLight
@@ -102,12 +101,6 @@ fun MainScreen(
     onQuickImportBackup: () -> Unit,
     installedFromBackup: List<String> = emptyList(),
     onSendRepoCommand: (List<AccountRecord>, String) -> Unit = { _, _ -> },
-    groups: List<GroupRecord> = emptyList(),
-    groupSending: Boolean = false,
-    onCreateGroup: (String, List<String>) -> Unit = { _, _ -> },
-    onDeleteGroup: (GroupRecord) -> Unit = {},
-    onSendGroupMessage: (GroupRecord, String, List<String>, String, Int) -> Unit =
-        { _, _, _, _, _ -> },
     onSaveProxy: (AccountRecord, String?, Boolean) -> Unit = { _, _, _ -> },
     onTestProxy: (AccountRecord, org.museswitcher.android.data.ProxySpec, (String) -> Unit) -> Unit =
         { _, _, cb -> cb("Tes proxy tidak tersedia.") },
@@ -125,7 +118,6 @@ fun MainScreen(
     )
     val activeAccount = sortedAccounts.firstOrNull { it.id == activeAccountId }
     var showRepoMenu = androidx.compose.runtime.remember { androidx.compose.runtime.mutableStateOf(false) }
-    var showGrupMenu = androidx.compose.runtime.remember { androidx.compose.runtime.mutableStateOf(false) }
     var showProxyVpnMenu = androidx.compose.runtime.remember { androidx.compose.runtime.mutableStateOf(false) }
 
     ModalNavigationDrawer(
@@ -300,16 +292,6 @@ fun MainScreen(
                     }
                     Spacer(Modifier.height(8.dp))
                     OutlinedButton(
-                        onClick = { showGrupMenu.value = true },
-                        modifier = Modifier.fillMaxWidth().shadow(3.dp, RoundedCornerShape(12.dp)),
-                        colors = ButtonDefaults.outlinedButtonColors(
-                            containerColor = MaterialTheme.colorScheme.surfaceContainerHigh.copy(alpha = 0.65f),
-                        ),
-                    ) {
-                        Text("Grup")
-                    }
-                    Spacer(Modifier.height(8.dp))
-                    OutlinedButton(
                         onClick = onOpenSettings,
                         modifier = Modifier.fillMaxWidth().shadow(3.dp, RoundedCornerShape(12.dp)),
                         colors = ButtonDefaults.outlinedButtonColors(
@@ -344,21 +326,6 @@ fun MainScreen(
                             warpEnabled = warpEnabled,
                             warpStatus = warpStatus,
                             onToggleWarp = onToggleWarp,
-                        )
-                    }
-                    if (showGrupMenu.value) {
-                        GrupMenuDialog(
-                            accounts = sortedAccounts,
-                            groups = groups,
-                            sending = groupSending,
-                            onDismiss = { showGrupMenu.value = false },
-                            onCreateGroup = onCreateGroup,
-                            onDeleteGroup = onDeleteGroup,
-                            onSendGroupMessage = onSendGroupMessage,
-                            onOpenAccount = { acc ->
-                                showGrupMenu.value = false
-                                onSelectAccount(acc)
-                            },
                         )
                     }
                     if (showRepoMenu.value) {
@@ -691,7 +658,8 @@ private fun DrawerAccountCard(
         UsageStatusBar(
             label = "Bonus",
             sisaPercent = account.quota?.extraRemainingPercent,
-            kosongText = "bonus belum kebaca",
+            kosongText = if (account.quota?.bonusState == "kosong")
+                "tidak ada bonus" else "bonus belum kebaca",
             warnaIsi = AtelierWarn,
         )
 
@@ -772,10 +740,14 @@ private fun UsageStatusBar(
                     RoundedCornerShape(99.dp),
                 ),
         ) {
-            if (sisa != null && sisa > 0) {
+            // Isi bar = yang TERPAKAI (koreksi Baginda Raja 2026-12-20:
+            // sisa 98% bar jangan full, terisi 2% saja; makin habis
+            // makin penuh). Teks tetap "Sisa X%".
+            val terpakai = if (sisa != null) 100 - sisa else 0
+            if (sisa != null && terpakai > 0) {
                 Box(
                     modifier = Modifier
-                        .fillMaxWidth(sisa / 100f)
+                        .fillMaxWidth(terpakai / 100f)
                         .height(6.dp)
                         .clip(RoundedCornerShape(99.dp))
                         .background(

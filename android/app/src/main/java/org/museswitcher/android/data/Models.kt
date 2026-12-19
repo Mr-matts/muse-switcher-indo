@@ -19,6 +19,8 @@ data class QuotaInfo(
     val resetText: String? = null,
     val planName: String? = null,
     val extraRemainingPercent: Int? = null,
+    /** "ada" = bonus topup terbaca, "kosong" = data subscription utuh tanpa field topup (akun tidak punya bonus), null = belum tahu. */
+    val bonusState: String? = null,
     val updatedAtMs: Long = 0L,
 )
 

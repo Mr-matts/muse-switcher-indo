@@ -23,6 +23,8 @@
   let lastIdentityStatusKey = "";
   let authCheckLastAt = 0;
   const installedNames = new Set();
+  const installedDiag = { api: 0, settings: 0, action: 0, flight: 0, dom: 0, actions: [] };
+  let installedSource = "api";
   let lastInstalledKey = "";
 
   function isVisible(el) {
@@ -112,7 +114,9 @@
       (obj.resetText ? ", " + obj.resetText.toLowerCase() : "") +
       (typeof obj.extraRemainingPercent === "number"
         ? ", bonus sisa " + obj.extraRemainingPercent + "%"
-        : ", bonus belum kebaca dari data subscription"));
+        : obj.bonusState === "kosong"
+          ? ", akun ini tidak ada bonus topup di data subscription"
+          : ", bonus belum kebaca dari data subscription"));
   }
 
   let lastUsageStatusKey = "";
@@ -173,8 +177,39 @@
       if (!extra.resetText && typeof s.statusSubtitle === "string" && s.statusSubtitle.trim()) {
         extra.resetText = s.statusSubtitle.trim().slice(0, 64);
       }
-      // Bonus = saldo topup/extra di data subscription (indo.6: nama
-      // field diperluas, tetap hanya angka asli dari API, tidak dikarang).
+      // Bonus = topup di objek subscription (desktop upstream
+      // mapMuseSub, MuseScripts.swift): field aslinya topupRowLabel,
+      // topupRowValueLabel (label teks, mis. persen terpakai),
+      // topupBalance, topupTotal. indo.6 cuma baca balance/total
+      // angka — akun yang bonusnya cuma tampil sebagai label teks
+      // jadi "bonus belum kebaca" terus (laporan HP 2026-12-20).
+      const topupLabelVal = [s.topupRowValueLabel, s.topup_row_value_label,
+        node.topupRowValueLabel, node.topup_row_value_label]
+        .find((v) => typeof v === "string" && v.trim());
+      const adaFieldTopup = ["topupRowLabel", "topup_row_label",
+        "topupRowValueLabel", "topup_row_value_label", "topupBalance",
+        "topup_balance", "topupTotal", "topup_total"].some((k) =>
+        k in s || k in node);
+      if (topupLabelVal) {
+        const mp = topupLabelVal.match(/(\d{1,3})\s*%/);
+        const frac = topupLabelVal.match(/([\d.,]+)\s*\/\s*([\d.,]+)/);
+        if (mp) {
+          const pct = parseInt(mp[1], 10);
+          extra.extraRemainingPercent = clampPct(
+            /sisa|remaining|left|剩余/i.test(topupLabelVal) ? pct : 100 - pct);
+        } else if (frac) {
+          const a = parseFloat(frac[1].replace(",", "."));
+          const b = parseFloat(frac[2].replace(",", "."));
+          if (b > 0 && Number.isFinite(a)) {
+            extra.extraRemainingPercent = clampPct(
+              /sisa|remaining|left|剩余/i.test(topupLabelVal)
+                ? (a / b) * 100 : 100 - (a / b) * 100);
+          }
+        }
+        if (typeof extra.extraRemainingPercent === "number") {
+          extra.bonusState = "ada";
+        }
+      }
       const bonusSumber = [s, u,
         (s.bonus && typeof s.bonus === "object") ? s.bonus : null,
         (s.topup && typeof s.topup === "object") ? s.topup : null,
@@ -209,6 +244,14 @@
         if (bs !== s && bs !== u && typeof pctPakai === "number") {
           extra.extraRemainingPercent = clampPct(100 - pctPakai);
         }
+      }
+      if (typeof extra.extraRemainingPercent === "number") {
+        extra.bonusState = "ada";
+      } else if (!adaFieldTopup) {
+        // Data subscription terbaca utuh tapi tidak ada field topup
+        // sama sekali: akun ini memang tidak punya bonus, bukan
+        // "belum kebaca" menggantung.
+        extra.bonusState = "kosong";
       }
       if (u.state === "UNLIMITED") {
         reportUsage(0, extra);
@@ -262,10 +305,12 @@
         apiEmail = node[ek].trim().toLowerCase();
       }
     }
-    // Daftar repo/skill/plugin terpasang bila API halaman menyediakannya
-    for (const lk of ["skills", "plugins", "installed_skills", "installedSkills",
-                      "installed_plugins", "installedPlugins", "installed_repos",
-                      "installedRepos", "repos", "repositories"]) {
+    // Daftar repo/skill/plugin terpasang bila API halaman menyediakannya.
+    // Kunci dicari dinamis (indo.7): array di bawah kunci berbau
+    // skill/plugin/repo/extension, bukan daftar nama tebakan saja.
+    for (const lk of Object.keys(node)) {
+      if (!/skill|plugin|repo|extension/i.test(lk)) continue;
+      if (/count|total|enabled|disabled|settings|config/i.test(lk)) continue;
       const arr = node[lk];
       if (!Array.isArray(arr)) continue;
       for (const item of arr.slice(0, 100)) {
@@ -274,7 +319,11 @@
         if (typeof nama === "string" && nama.trim().length >= 2 && nama.trim().length <= 80) {
           const ket = typeof item.description === "string" && item.description.trim()
             ? " — " + item.description.trim().slice(0, 80) : "";
-          installedNames.add(nama.trim() + ket);
+          if (!installedNames.has(nama.trim() + ket)) {
+            installedNames.add(nama.trim() + ket);
+            installedDiag[installedSource] =
+              (installedDiag[installedSource] || 0) + 1;
+          }
         }
       }
     }
@@ -290,7 +339,7 @@
     }
   }
 
-  const INSPECT_HINT_RE = /percent_used|percentUsed|quota_status|quotaStatus|usage_row_value_label|usageRowValueLabel|topup_balance|topupBalance|bonus_balance|bonusBalance|extra_balance|extraBalance|remaining_credits|credit_balance|out_of_credits|avatar_url|avatarUrl|profile_picture|photo_url|subscription|installed_skills|installedSkills|installed_plugins|installedPlugins/i;
+  const INSPECT_HINT_RE = /percent_used|percentUsed|quota_status|quotaStatus|usage_row_value_label|usageRowValueLabel|topup_balance|topupBalance|bonus_balance|bonusBalance|extra_balance|extraBalance|remaining_credits|credit_balance|out_of_credits|avatar_url|avatarUrl|profile_picture|photo_url|subscription|installed_skills|installedSkills|installed_plugins|installedPlugins|topupRowValueLabel|topup_row_value_label|"skills"|"plugins"/i;
 
   function inspectText(txt) {
     if (typeof txt !== "string" || txt.length < 2 || txt.length > 400000) return;
@@ -887,10 +936,11 @@
       postBridge({ type: "installed", items: daftar });
     }
     reportInstalledStatus("berhasil",
-      daftar.length + " repo/skill terbaca dari halaman akun ini");
+      daftar.length + " repo/skill terbaca — " + diagInstalledText());
     return true;
   }
   function scrapeInstalledDom() {
+    const sebelumDom = installedNames.size;
     try {
       // Tautan GitHub yang tampil di sidebar/nav/aside halaman akun ini
       const wadahNav = document.querySelectorAll(
@@ -938,6 +988,122 @@
         if (t.length >= 2 && t.length <= 80) installedNames.add(t);
       });
     } catch (_) {}
+    installedDiag.dom = installedNames.size - sebelumDom;
+  }
+  function diagInstalledText() {
+    const d = installedDiag;
+    return "diag: api " + d.api + ", settings " + d.settings +
+      ", action " + d.action + ", flight " + d.flight + ", dom " + d.dom +
+      (d.actions.length ? "; action ketemu: " + d.actions.slice(0, 6).join(", ") : "; action skill/plugin tidak ketemu");
+  }
+  // Sumber nyata indo.7: desktop upstream TIDAK punya fitur daftar
+  // skill (dicek MuseScripts.swift + group-engine: tidak ada), jadi
+  // indo.6 murni tebakan DOM dan gagal di HP. Jalur yang benar-benar
+  // ada di halaman Muse: (1) preloadHatchSettingsData() — data
+  // settings akun yang sama yang dipakai desktop buat email/profil,
+  // (2) server action halaman bernama *Skill*/*Plugin*/*Repo* yang
+  // ditemukan dari chunk TURBOPACK (pola createServerReference yang
+  // sama dengan fetchSubscriptionAction), dipanggil fetch/get-nya,
+  // (3) data flight __next_f di script inline. Semua hasil masuk
+  // inspectNode yang sama; diagnostik mencatat sumber + jumlahnya.
+  let installedActiveAt = 0;
+  let installedActiveInflight = false;
+  async function fetchInstalledActive() {
+    if (installedActiveInflight) return;
+    if (Date.now() - installedActiveAt < 120000) return;
+    if (/\/login|\/auth|auth\.meta\.com/i.test(location.href)) return;
+    const tpGlobal = globalThis.TURBOPACK;
+    if (!tpGlobal || Array.isArray(tpGlobal) || typeof tpGlobal.push !== "function") return;
+    installedActiveInflight = true;
+    installedActiveAt = Date.now();
+    try {
+      if (!window.__museTp) {
+        tpGlobal.push(["__muse_init__", 999999991, (ctx) => { window.__museTp = ctx; }]);
+        tpGlobal.push(["__muse_run__", { otherChunks: [], runtimeModuleIds: [999999991] }]);
+      }
+      const tp = window.__museTp;
+      if (!tp) return;
+      // (1) Data settings akun
+      if (window.__musePreloadModId && typeof tp.A === "function") {
+        try {
+          const preMod = await tp.A(window.__musePreloadModId).catch(() => null);
+          if (preMod && typeof preMod.preloadHatchSettingsData === "function") {
+            const preRes = await Promise.resolve(
+              preMod.preloadHatchSettingsData()).catch(() => null);
+            if (preRes) {
+              installedSource = "settings";
+              inspectNode(preRes, 0);
+              installedSource = "api";
+            }
+          }
+        } catch (_) {}
+      }
+      // (2) Server action skill/plugin/repo dari chunk halaman
+      if (!window.__museSkillActions) {
+        window.__museSkillActions = [];
+        const reAct = /createServerReference\)\("([0-9a-f]{32,64})"[^)]*"((?:fetch|get|list|load)[A-Za-z0-9_]*(?:Skill|Plugin|Repo|Extension|Connector|Tool)[A-Za-z0-9_]*Action)"/g;
+        for (const sc of Array.from(
+            document.querySelectorAll('script[src*="/_next/static/"]')).slice(0, 40)) {
+          if (!sc.src) continue;
+          try {
+            const txt = await fetch(sc.src, { cache: "force-cache" })
+              .then((r) => r.text());
+            let m;
+            while ((m = reAct.exec(txt)) !== null) {
+              if (!window.__museSkillActions.some((a) => a.id === m[1])) {
+                window.__museSkillActions.push({ id: m[1], name: m[2] });
+              }
+            }
+          } catch (_) {}
+        }
+        installedDiag.actions = window.__museSkillActions.map((a) => a.name);
+      }
+      if (window.__museSkillActions.length && tp.c &&
+          typeof tp.c.values === "function") {
+        let callServerFn = null;
+        for (const m of tp.c.values()) {
+          if (m && m.exports && typeof m.exports.callServer === "function") {
+            callServerFn = m.exports.callServer;
+            break;
+          }
+        }
+        if (callServerFn) {
+          for (const act of window.__museSkillActions.slice(0, 8)) {
+            try {
+              const res = await callServerFn(act.id, []);
+              installedSource = "action";
+              inspectNode(res, 0);
+              installedSource = "api";
+            } catch (_) {
+              try {
+                const res2 = await callServerFn(act.id, [{}]);
+                installedSource = "action";
+                inspectNode(res2, 0);
+                installedSource = "api";
+              } catch (_) {}
+            }
+          }
+        }
+      }
+      // (3) Flight data inline
+      try {
+        installedSource = "flight";
+        document.querySelectorAll("script:not([src])").forEach((sc) => {
+          const t = sc.textContent || "";
+          if (t.length > 40 && t.length < 400000 &&
+              /skill|plugin/i.test(t)) inspectText(t);
+        });
+        installedSource = "api";
+      } catch (_) {}
+      if (!kirimInstalled()) {
+        reportInstalledStatus("gagal",
+          "belum kebaca dari settings/action/flight/DOM halaman akun ini — " +
+          diagInstalledText());
+      }
+    } catch (_) {
+    } finally {
+      installedActiveInflight = false;
+    }
   }
   function scanInstalled(isLogin) {
     const now = Date.now();
@@ -949,9 +1115,11 @@
       return;
     }
     scrapeInstalledDom();
+    fetchInstalledActive();
     if (!kirimInstalled()) {
       reportInstalledStatus("gagal",
-        "belum kebaca, halaman akun ini tidak menampilkan daftar repo/skill — buka akunnya dulu");
+        "belum kebaca, lagi ambil dari settings/action halaman — " +
+        diagInstalledText());
     }
   }
 
