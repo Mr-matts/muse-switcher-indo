@@ -25,6 +25,7 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.lifecycle.lifecycleScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import org.museswitcher.android.data.AccountRecord
@@ -42,7 +43,13 @@ import org.museswitcher.android.data.ProxyTester
 import org.museswitcher.android.data.ReleaseUpdateInfo
 import org.museswitcher.android.data.WireGuardParser
 import org.museswitcher.android.data.WarpManager
+import org.museswitcher.android.data.IpProbe
+import org.museswitcher.android.data.TunnelManager
+import org.museswitcher.android.data.VpnRouteEvent
+import org.museswitcher.android.data.VpnRouteState
+import org.museswitcher.android.data.VpnRouteStatus
 import org.museswitcher.android.data.WireGuardVault
+import org.museswitcher.android.data.vpnTransition
 import org.museswitcher.android.data.WebDavConfig
 import org.museswitcher.android.data.WebDavSync
 import org.museswitcher.android.ui.AccountEditorSheet
@@ -68,6 +75,8 @@ class MainActivity : ComponentActivity() {
     private var toastMessage by mutableStateOf<String?>(null)
     private var busyStatus by mutableStateOf<String?>(null)
     private var updateInfo by mutableStateOf<ReleaseUpdateInfo?>(null)
+    /** State VPN dalam aplikasi ala muse-deck (fail-closed). */
+    private var vpnState by mutableStateOf(VpnRouteState())
 
     private var showAccountEditor by mutableStateOf(false)
     private var editingAccount by mutableStateOf<AccountRecord?>(null)
@@ -111,72 +120,188 @@ class MainActivity : ComponentActivity() {
         }
     }
 
-    private var pendingWarpOn = false
-    private val warpPermissionLauncher = registerForActivityResult(
+    private var pendingVpnConnect: (() -> Unit)? = null
+    private val vpnPermissionLauncher = registerForActivityResult(
         ActivityResultContracts.StartActivityForResult()
     ) { res ->
-        if (pendingWarpOn) {
-            pendingWarpOn = false
+        val aksi = pendingVpnConnect
+        pendingVpnConnect = null
+        if (aksi != null) {
             if (res.resultCode == RESULT_OK) {
-                nyalakanWarp()
+                aksi()
             } else {
+                vpnState = vpnTransition(
+                    vpnState,
+                    VpnRouteEvent.ConnectFail("Izin VPN Android tidak diberikan."),
+                )
                 updateSettings(
                     appState.settings.copy(
                         warpEnabled = false,
-                        warpStatus = "gagal: izin VPN Android tidak diberikan",
+                        vpnMode = "off",
+                        vpnStatus = "gagal: izin VPN Android tidak diberikan",
                     )
                 )
-                showMessage("Izin VPN tidak diberikan, WARP tetap mati")
+                showMessage("Izin VPN tidak diberikan, VPN tetap mati")
             }
+        }
+    }
+
+    private fun mintaIzinLalu(aksi: () -> Unit) {
+        val intentIzin = TunnelManager.prepareIntent(this)
+        if (intentIzin != null) {
+            pendingVpnConnect = aksi
+            vpnPermissionLauncher.launch(intentIzin)
+        } else {
+            aksi()
         }
     }
 
     private fun toggleWarp(nyala: Boolean) {
         if (!nyala) {
-            WarpManager.matikan(this)
-            updateSettings(
-                appState.settings.copy(warpEnabled = false, warpStatus = "WARP mati")
-            )
-            showMessage("WARP mati")
+            matikanVpn()
             return
         }
-        val intentIzin = WarpManager.prepareIntent(this)
-        if (intentIzin != null) {
-            pendingWarpOn = true
-            updateSettings(
-                appState.settings.copy(warpStatus = "menunggu izin VPN Android…")
-            )
-            warpPermissionLauncher.launch(intentIzin)
-        } else {
-            nyalakanWarp()
-        }
+        mintaIzinLalu { sambungkanVpn("warp", "WARP 1.1.1.1") }
     }
 
-    private fun nyalakanWarp() {
-        updateSettings(appState.settings.copy(warpStatus = "menyalakan WARP…"))
+    private fun toggleProfileVpn(account: AccountRecord, nyala: Boolean) {
+        if (!nyala) {
+            matikanVpn()
+            return
+        }
+        val nama = account.wireGuardName ?: account.alias
+        mintaIzinLalu { sambungkanVpn(account.id, nama) }
+    }
+
+    /**
+     * Sambungkan VPN dalam aplikasi ala muse-deck: catat IP lama,
+     * blokir muatan selama menyambung (fail-closed), nyalakan tunnel
+     * tunggal (WARP/profil saling menggantikan), buktikan IP berubah
+     * lewat probe, baru CONNECTED. Gagal = tetap terblokir sampai
+     * pengguna coba lagi atau mematikan VPN.
+     */
+    private fun sambungkanVpn(profileId: String, profileName: String) {
+        val ipLamaAwal = if (vpnState.status == VpnRouteStatus.DIRECT) null else vpnState.ipBefore
         lifecycleScope.launch {
+            val ipBefore = ipLamaAwal ?: withContext(Dispatchers.IO) { IpProbe.fetchPublicIp() }
+            vpnState = vpnTransition(
+                vpnState,
+                VpnRouteEvent.ConnectStart(profileId, profileName, ipBefore),
+            )
+            val generasi = vpnState.generation
+            updateSettings(
+                appState.settings.copy(
+                    vpnMode = if (profileId == "warp") "warp" else "profile",
+                    vpnProfileAccountId = if (profileId == "warp") {
+                        appState.settings.vpnProfileAccountId
+                    } else {
+                        profileId
+                    },
+                    vpnStatus = "menyalakan $profileName…",
+                    warpStatus = if (profileId == "warp") "menyalakan WARP…" else appState.settings.warpStatus,
+                )
+            )
             try {
-                val (terenkripsi, pesan) = withContext(Dispatchers.IO) {
-                    WarpManager.nyalakan(this@MainActivity, appState.settings.warpConfEncrypted)
+                var confWarpBaru: String? = null
+                withContext(Dispatchers.IO) {
+                    if (profileId == "warp") {
+                        val (terenkripsi, _) = WarpManager.nyalakan(
+                            this@MainActivity,
+                            appState.settings.warpConfEncrypted,
+                        )
+                        confWarpBaru = terenkripsi
+                    } else {
+                        val acc = appState.accounts.firstOrNull { it.id == profileId }
+                            ?: throw IllegalStateException("Akun pemilik profil tidak ketemu.")
+                        val conf = acc.wireGuardConfEncrypted?.let { WireGuardVault.decrypt(it) }
+                            ?: throw IllegalStateException(
+                                "Profil .conf tidak terbaca dari penyimpanan terenkripsi. Impor ulang file-nya."
+                            )
+                        TunnelManager.start(this@MainActivity, conf)
+                    }
                 }
+                if (vpnState.generation != generasi) return@launch
+                var ipNow: String? = null
+                for (percobaan in 1..6) {
+                    delay(2000)
+                    if (vpnState.generation != generasi) return@launch
+                    ipNow = withContext(Dispatchers.IO) { IpProbe.fetchPublicIp() }
+                    if (ipNow != null && ipNow != ipBefore) break
+                }
+                if (ipNow == null || (ipBefore != null && ipNow == ipBefore)) {
+                    vpnState = vpnTransition(
+                        vpnState,
+                        VpnRouteEvent.ConnectFail(
+                            "Tunnel nyala tapi IP keluar belum terbukti berubah " +
+                                "(IP terlihat: ${ipNow ?: "tidak terbaca"}). Muatan tetap " +
+                                "diblokir supaya IP asli tidak bocor — coba lagi atau matikan VPN."
+                        ),
+                    )
+                    updateSettings(
+                        appState.settings.copy(
+                            warpEnabled = false,
+                            vpnStatus = vpnState.message,
+                            warpConfEncrypted = confWarpBaru ?: appState.settings.warpConfEncrypted,
+                        )
+                    )
+                    showMessage("VPN belum terbukti: IP belum berubah")
+                    return@launch
+                }
+                vpnState = vpnTransition(vpnState, VpnRouteEvent.ConnectOk(ipNow))
                 updateSettings(
                     appState.settings.copy(
-                        warpEnabled = true,
-                        warpStatus = pesan,
-                        warpConfEncrypted = terenkripsi,
+                        warpEnabled = profileId == "warp",
+                        warpStatus = if (profileId == "warp") {
+                            "WARP nyala · IP $ipBefore → $ipNow"
+                        } else {
+                            appState.settings.warpStatus
+                        },
+                        warpConfEncrypted = confWarpBaru ?: appState.settings.warpConfEncrypted,
+                        vpnStatus = "$profileName terhubung · IP $ipBefore → $ipNow",
                     )
                 )
-                showMessage(pesan)
+                showMessage("$profileName terhubung · IP $ipNow")
+                webViewPool.reloadActive()
             } catch (e: Exception) {
+                if (vpnState.generation != generasi) return@launch
+                vpnState = vpnTransition(
+                    vpnState,
+                    VpnRouteEvent.ConnectFail("Gagal: ${e.message}"),
+                )
                 updateSettings(
                     appState.settings.copy(
                         warpEnabled = false,
-                        warpStatus = "gagal: ${e.message}",
+                        vpnStatus = "gagal: ${e.message}",
                     )
                 )
-                showMessage("WARP gagal: ${e.message}")
+                showMessage("VPN gagal: ${e.message}")
             }
         }
+    }
+
+    private fun matikanVpn() {
+        TunnelManager.stop(this)
+        lifecycleScope.launch {
+            val ipNow = withContext(Dispatchers.IO) { IpProbe.fetchPublicIp() }
+            vpnState = vpnTransition(vpnState, VpnRouteEvent.GoDirect(ipNow))
+            updateSettings(
+                appState.settings.copy(
+                    warpEnabled = false,
+                    warpStatus = "WARP mati",
+                    vpnMode = "off",
+                    vpnStatus = "VPN mati — memakai IP asli" +
+                        (ipNow?.let { " ($it)" } ?: "") + ".",
+                )
+            )
+            showMessage("VPN mati — IP asli")
+            webViewPool.reloadActive()
+        }
+    }
+
+    private fun cobaLagiVpn() {
+        val id = vpnState.profileId ?: return
+        val nama = vpnState.profileName ?: id
+        mintaIzinLalu { sambungkanVpn(id, nama) }
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -185,6 +310,23 @@ class MainActivity : ComponentActivity() {
 
         store = AccountStore(applicationContext)
         appState = store.load()
+        TunnelManager.onTunnelStateChanged = { keadaan ->
+            if (keadaan == com.wireguard.android.backend.Tunnel.State.DOWN &&
+                vpnState.status == VpnRouteStatus.CONNECTED
+            ) {
+                // Fail-closed ala muse-deck: putus = terblokir, bukan bocor.
+                vpnState = vpnTransition(
+                    vpnState,
+                    VpnRouteEvent.ConnectFail(
+                        "VPN putus. Muatan diblokir supaya IP asli tidak bocor — " +
+                            "coba lagi atau matikan VPN."
+                    ),
+                )
+                updateSettings(
+                    appState.settings.copy(warpEnabled = false, vpnStatus = vpnState.message)
+                )
+            }
+        }
 
         webViewPool = ProfileWebViewPool(
             context = this,
@@ -454,9 +596,12 @@ class MainActivity : ComponentActivity() {
                             pendingDeleteAccount = acc
                         },
                         onReload = { webViewPool.reloadActive() },
-                        warpEnabled = appState.settings.warpEnabled && WarpManager.isUp(),
+                        warpEnabled = vpnState.profileId == "warp" && vpnState.desired,
                         warpStatus = appState.settings.warpStatus,
                         onToggleWarp = { nyala -> toggleWarp(nyala) },
+                        vpnState = vpnState,
+                        vpnStatus = appState.settings.vpnStatus,
+                        onToggleProfileVpn = { acc, nyala -> toggleProfileVpn(acc, nyala) },
                         cloneLabel = appState.settings.cloneLabel ?: BuildConfig.CLONE_LABEL,
                         darkMode = appState.settings.darkMode,
                         onToggleTheme = { gelap ->
@@ -516,6 +661,7 @@ class MainActivity : ComponentActivity() {
                             importWireGuardLauncher.launch(arrayOf("*/*"))
                         },
                         onDeleteWireGuard = { acc ->
+                            if (vpnState.profileId == acc.id && vpnState.desired) matikanVpn()
                             mutateAccount(acc.id) {
                                 it.copy(
                                     wireGuardName = null,
@@ -528,6 +674,29 @@ class MainActivity : ComponentActivity() {
                             }
                         },
                         onOpenWireGuardApp = { openWireGuardApp() },
+                    )
+                }
+
+                if (vpnState.blocked) {
+                    AlertDialog(
+                        onDismissRequest = { /* fail-closed: tidak bisa ditutup */ },
+                        title = { Text("VPN ${vpnState.profileName ?: ""}") },
+                        text = {
+                            Text(
+                                vpnState.message +
+                                    (vpnState.ipBefore?.let { "\nIP sebelum VPN: $it" } ?: "")
+                            )
+                        },
+                        confirmButton = {
+                            if (vpnState.status == VpnRouteStatus.FAILED) {
+                                TextButton(onClick = { cobaLagiVpn() }) { Text("Coba lagi") }
+                            }
+                        },
+                        dismissButton = {
+                            TextButton(onClick = { matikanVpn() }) {
+                                Text("Matikan VPN (IP asli)")
+                            }
+                        },
                     )
                 }
 
@@ -753,7 +922,7 @@ class MainActivity : ComponentActivity() {
     /**
      * Parse + simpan profil WireGuard untuk akun. Isi .conf lengkap
      * disimpan terenkripsi KeyStore; ringkasan tanpa private key yang
-     * ditampilkan. VPN sistem tidak diaktifkan dari sini.
+     * ditampilkan. Tunnel dinyalakan dari menu Proxy/VPN.
      */
     private fun saveWireGuardProfile(
         account: AccountRecord,
@@ -778,8 +947,8 @@ class MainActivity : ComponentActivity() {
             )
         }
         return "Profil WireGuard ${profil.name} tersimpan untuk ${account.alias} " +
-            "(endpoint ${profil.endpoint}). VPN sistem belum aktif dari aplikasi ini; " +
-            "aktifkan tunnel-nya di aplikasi WireGuard resmi."
+            "(endpoint ${profil.endpoint}). Nyalakan lewat switch profil di menu " +
+            "Proxy/VPN — tunnel jalan di dalam aplikasi ini."
     }
 
     private fun importWireGuardFromUri(accountId: String, uri: Uri) {

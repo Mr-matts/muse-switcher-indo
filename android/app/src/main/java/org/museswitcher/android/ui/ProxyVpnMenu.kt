@@ -31,6 +31,8 @@ import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
 import org.museswitcher.android.data.AccountRecord
 import org.museswitcher.android.data.ProxySpec
+import org.museswitcher.android.data.VpnRouteState
+import org.museswitcher.android.data.VpnRouteStatus
 
 /**
  * Menu Proxy/VPN (permintaan Baginda Raja 2026-12-19: "repo kita").
@@ -39,10 +41,11 @@ import org.museswitcher.android.data.ProxySpec
  * (Android hanya mengizinkan satu proxy override per aplikasi, jadi
  * proxy mengikuti akun yang sedang dibuka).
  *
- * WireGuard: .conf bisa diimpor/ditempel, diparse, dan disimpan
- * terenkripsi. VPN sistem TIDAK diaktifkan aplikasi ini — Android
- * mewajibkan VpnService + izin pengguna dan stack WireGuard penuh
- * tidak disertakan. Status ditulis jujur, tidak diklaim aktif.
+ * WireGuard (indo.9, adaptasi moccalatte/muse-deck MIT): .conf
+ * diimpor, disimpan terenkripsi, dan tunnel-nya DINYALAKAN dari
+ * dalam aplikasi ini (VpnService + GoBackend, satu tunnel global,
+ * IncludedApplications package ini saja, fail-closed + probe IP).
+ * WARP dan profil saling menggantikan.
  */
 @Composable
 fun ProxyVpnMenuDialog(
@@ -58,6 +61,9 @@ fun ProxyVpnMenuDialog(
     warpEnabled: Boolean = false,
     warpStatus: String? = null,
     onToggleWarp: (Boolean) -> Unit = {},
+    vpnState: VpnRouteState = VpnRouteState(),
+    vpnStatus: String? = null,
+    onToggleProfileVpn: (AccountRecord, Boolean) -> Unit = { _, _ -> },
 ) {
     var selectedId by remember {
         mutableStateOf(activeAccountId ?: accounts.firstOrNull()?.id)
@@ -111,6 +117,38 @@ fun ProxyVpnMenuDialog(
                     fontWeight = FontWeight.SemiBold,
                 )
                 Spacer(Modifier.height(4.dp))
+                Text(
+                    text = "VPN dalam aplikasi (ala Muse Deck): satu tunnel untuk " +
+                        "semua akun, hanya trafik aplikasi ini yang masuk tunnel, " +
+                        "IP aplikasi lain tidak berubah. WARP dan profil WireGuard " +
+                        "saling menggantikan — satu VPN aktif.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+                Spacer(Modifier.height(4.dp))
+                Text(
+                    text = "Status VPN: " + when (vpnState.status) {
+                        VpnRouteStatus.DIRECT -> "mati — IP asli" +
+                            (vpnState.ipNow?.let { " ($it)" } ?: "")
+                        VpnRouteStatus.CONNECTING ->
+                            "menyambung ${vpnState.profileName ?: ""}… muatan diblokir"
+                        VpnRouteStatus.CONNECTED ->
+                            "${vpnState.profileName ?: "VPN"} terhubung · IP " +
+                                "${vpnState.ipBefore ?: "?"} → ${vpnState.ipNow ?: "?"}"
+                        VpnRouteStatus.FAILED -> "gagal/putus — muatan diblokir (fail-closed)"
+                    },
+                    style = MaterialTheme.typography.bodySmall,
+                    fontWeight = FontWeight.SemiBold,
+                )
+                vpnStatus?.let { status ->
+                    Spacer(Modifier.height(2.dp))
+                    Text(
+                        text = status,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+                Spacer(Modifier.height(10.dp))
                 Text(
                     text = "VPN Cloudflare WARP gratis tanpa daftar akun: kunci dibuat " +
                         "di HP ini, perangkat didaftarkan anonim. Izin VPN Android " +
@@ -313,16 +351,42 @@ fun ProxyVpnMenuDialog(
                         style = MaterialTheme.typography.bodySmall,
                     )
                     Spacer(Modifier.height(4.dp))
+                    val profilIniAktif = vpnState.profileId == selected.id && vpnState.desired
                     Text(
-                        text = "Status: profil tersimpan terenkripsi, VPN sistem BELUM aktif " +
-                            "dari aplikasi ini. Android mewajibkan izin VPN dari kamu dan " +
-                            "stack WireGuard penuh tidak disertakan di aplikasi ini, jadi " +
-                            "tunnel-nya diaktifkan lewat aplikasi WireGuard resmi memakai " +
-                            "file .conf yang sama. Sesudah VPN sistem nyala, semua akun " +
-                            "di HP ini ikut lewat tunnel itu.",
+                        text = if (profilIniAktif) {
+                            "Status: profil ini " + when (vpnState.status) {
+                                VpnRouteStatus.CONNECTED ->
+                                    "TERHUBUNG di dalam aplikasi · IP " +
+                                        "${vpnState.ipBefore ?: "?"} → ${vpnState.ipNow ?: "?"}"
+                                VpnRouteStatus.CONNECTING -> "sedang menyambung…"
+                                VpnRouteStatus.FAILED -> "gagal/putus — muatan diblokir"
+                                VpnRouteStatus.DIRECT -> "mati"
+                            }
+                        } else {
+                            "Status: profil tersimpan terenkripsi, belum nyala. " +
+                                "Nyalakan switch di bawah — tunnel jalan di dalam " +
+                                "aplikasi ini (izin VPN Android diminta sekali), " +
+                                "semua akun keluar lewat IP profil ini."
+                        },
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
+                    Spacer(Modifier.height(6.dp))
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                    ) {
+                        Text(
+                            if (profilIniAktif) "Profil ini nyala" else "Nyalakan profil ini"
+                        )
+                        Switch(
+                            checked = profilIniAktif,
+                            onCheckedChange = { nyala ->
+                                onToggleProfileVpn(selected, nyala)
+                            },
+                        )
+                    }
                     Spacer(Modifier.height(8.dp))
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         OutlinedButton(onClick = onOpenWireGuardApp) {
@@ -340,9 +404,8 @@ fun ProxyVpnMenuDialog(
                 } else {
                     Text(
                         text = "Belum ada profil WireGuard untuk akun ini. Impor file .conf " +
-                            "atau tempel isinya; profil diparse dan disimpan terenkripsi. " +
-                            "VPN sistem belum diaktifkan dari aplikasi ini (butuh izin VPN " +
-                            "Android + aplikasi WireGuard resmi).",
+                            "atau tempel isinya; profil diparse, disimpan terenkripsi, " +
+                            "lalu bisa dinyalakan dari aplikasi ini.",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
@@ -389,7 +452,7 @@ fun ProxyVpnMenuDialog(
                 Text(
                     text = "1. Proton VPN gratis: buat akun gratis di protonvpn.com, masuk " +
                         "Downloads → WireGuard, unduh file .conf, lalu impor di sini dan " +
-                        "aktifkan di aplikasi WireGuard resmi.\n" +
+                        "nyalakan switch profilnya.\n" +
                         "2. Cloudflare WARP: aplikasi 1.1.1.1 resmi gratis tinggal nyalakan " +
                         "(VPN sistem, tanpa file .conf).\n" +
                         "3. Proxy: pakai proxy milikmu sendiri (server/VPS/langgananmu), " +

@@ -169,6 +169,11 @@ data class AppSettings(
     val warpStatus: String? = null,
     /** Config WARP hasil registrasi anonim, terenkripsi KeyStore. */
     val warpConfEncrypted: String? = null,
+    /** VPN dalam aplikasi ala muse-deck (indo.9): "off" | "warp" | "profile". */
+    val vpnMode: String = "off",
+    /** Id akun pemilik profil .conf yang dipilih untuk mode profile. */
+    val vpnProfileAccountId: String? = null,
+    val vpnStatus: String? = null,
     val webDav: WebDavConfig = WebDavConfig(),
 )
 

@@ -1,11 +1,6 @@
 package org.museswitcher.android.data
 
 import android.content.Context
-import android.net.VpnService
-import com.wireguard.android.backend.Backend
-import com.wireguard.android.backend.GoBackend
-import com.wireguard.android.backend.Tunnel
-import com.wireguard.config.Config
 import com.wireguard.crypto.KeyPair
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
@@ -16,8 +11,6 @@ import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
-import java.io.BufferedReader
-import java.io.StringReader
 import java.time.Instant
 import java.util.UUID
 import java.util.concurrent.TimeUnit
@@ -43,27 +36,10 @@ object WarpManager {
     private const val CLIENT_VERSION = "a-6.38.9-5641"
     private const val USER_AGENT = "1.1.1.1/6.38.9-5641 (Android 16.0.0)"
 
-    @Volatile
-    private var backend: Backend? = null
-
-    @Volatile
-    var tunnelState: Tunnel.State = Tunnel.State.DOWN
-        private set
-
-    private val tunnel = object : Tunnel {
-        override fun getName(): String = "warp"
-        override fun onStateChange(newState: Tunnel.State) {
-            tunnelState = newState
-        }
-    }
-
-    private fun backend(context: Context): Backend =
-        backend ?: GoBackend(context.applicationContext).also { backend = it }
-
     /** Intent izin VPN bila belum diberikan; null = izin sudah ada. */
-    fun prepareIntent(context: Context) = VpnService.prepare(context)
+    fun prepareIntent(context: Context) = TunnelManager.prepareIntent(context)
 
-    fun isUp(): Boolean = tunnelState == Tunnel.State.UP
+    fun isUp(): Boolean = TunnelManager.isUp()
 
     /**
      * Nyalakan WARP. [confTersimpan] = config terenkripsi dari
@@ -78,16 +54,9 @@ object WarpManager {
             conf = daftarPerangkat()
             baruDaftar = true
         }
-        val config = try {
-            Config.parse(BufferedReader(StringReader(conf)))
-        } catch (e: Exception) {
-            throw IllegalStateException("config WARP tidak terbaca: ${e.message}")
-        }
-        try {
-            backend(context).setState(tunnel, Tunnel.State.UP, config)
-        } catch (e: Exception) {
-            throw IllegalStateException("tunnel WARP gagal nyala: ${e.message}")
-        }
+        // Tunnel tunggal ala muse-deck: IncludedApplications package
+        // ini saja, menggantikan profil .conf yang sedang nyala.
+        TunnelManager.start(context, conf)
         val terenkripsi = WireGuardVault.encrypt(conf)
             ?: throw IllegalStateException("config WARP gagal disimpan terenkripsi")
         return terenkripsi to if (baruDaftar) {
@@ -98,11 +67,7 @@ object WarpManager {
     }
 
     fun matikan(context: Context) {
-        try {
-            backend(context).setState(tunnel, Tunnel.State.DOWN, null)
-        } catch (_: Exception) {
-        }
-        tunnelState = Tunnel.State.DOWN
+        TunnelManager.stop(context)
     }
 
     /**

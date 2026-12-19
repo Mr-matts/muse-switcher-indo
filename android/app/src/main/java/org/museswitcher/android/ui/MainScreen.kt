@@ -113,6 +113,10 @@ fun MainScreen(
     warpEnabled: Boolean = false,
     warpStatus: String? = null,
     onToggleWarp: (Boolean) -> Unit = {},
+    vpnState: org.museswitcher.android.data.VpnRouteState =
+        org.museswitcher.android.data.VpnRouteState(),
+    vpnStatus: String? = null,
+    onToggleProfileVpn: (AccountRecord, Boolean) -> Unit = { _, _ -> },
 ) {
     val sortedAccounts = accounts.sortedWith(
         compareByDescending<AccountRecord> { it.pinned }.thenBy { it.createdAtMs }
@@ -343,6 +347,9 @@ fun MainScreen(
                             warpEnabled = warpEnabled,
                             warpStatus = warpStatus,
                             onToggleWarp = onToggleWarp,
+                            vpnState = vpnState,
+                            vpnStatus = vpnStatus,
+                            onToggleProfileVpn = onToggleProfileVpn,
                         )
                     }
                     if (showRepoMenu.value) {
