@@ -148,6 +148,18 @@ class MainActivity : ComponentActivity() {
                     mutateAccount(accId) { it.copy(installedItems = items) }
                 }
             },
+            onIdentityStatus = { accId, state, reason ->
+                val current = appState.accounts.firstOrNull { it.id == accId }
+                val teks = if (reason.isBlank()) state else "$state: $reason"
+                val sekarang = System.currentTimeMillis()
+                if (current != null &&
+                    (teks != current.avatarStatus || sekarang - current.avatarStatusAtMs > 60000)
+                ) {
+                    mutateAccount(accId) {
+                        it.copy(avatarStatus = teks, avatarStatusAtMs = sekarang)
+                    }
+                }
+            },
             onPageProgress = { accId, progress ->
                 if (accId == appState.activeAccountId) {
                     pageProgress = progress
@@ -216,6 +228,28 @@ class MainActivity : ComponentActivity() {
                         onPickImportBackup = { importBackupLauncher.launch(arrayOf("*/*")) },
                         onPickExportBackup = {
                             exportBackupLauncher.launch("muse-switcher-android-${System.currentTimeMillis() / 1000}.musebackup")
+                        },
+                        profilStatusText = run {
+                            val aktif = appState.accounts.firstOrNull {
+                                it.id == appState.activeAccountId
+                            } ?: appState.accounts.firstOrNull()
+                            when {
+                                aktif == null -> "Belum ada akun."
+                                aktif.avatarUrl != null && aktif.avatarStatus == null ->
+                                    "Foto profil ${aktif.alias} sudah tersimpan."
+                                aktif.avatarStatus != null ->
+                                    "Akun ${aktif.alias}: ${aktif.avatarStatus}"
+                                else -> "Akun ${aktif.alias}: foto profil belum pernah " +
+                                    "berhasil diambil. Buka halaman Muse akun ini, " +
+                                    "lalu tap Ambil ulang profil."
+                            }
+                        },
+                        onAmbilProfil = {
+                            if (webViewPool.ambilProfilPaksa()) {
+                                showMessage("Mengambil ulang profil akun aktif…")
+                            } else {
+                                showMessage("Buka dulu akunnya, lalu coba lagi")
+                            }
                         },
                         onCheckUpdate = { runCheckUpdate() },
                         onOpenUrl = { url -> openExternalTrustedUrl(url) },

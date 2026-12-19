@@ -26,6 +26,7 @@ class MuseJsBridge(
     private val onAutoApproved: (accountId: String, buttonLabel: String) -> Unit,
     private val onIdentityUpdate: (accountId: String, avatarDataUrl: String?, email: String?) -> Unit = { _, _, _ -> },
     private val onInstalledUpdate: (accountId: String, items: List<String>) -> Unit = { _, _ -> },
+    private val onIdentityStatus: (accountId: String, state: String, reason: String) -> Unit = { _, _, _ -> },
 ) {
     companion object {
         const val WEB_MESSAGE_OBJ = "MuseAndroidBridge"
@@ -92,6 +93,14 @@ class MuseJsBridge(
                         mainHandler.post { onInstalledUpdate(accountId, items) }
                     }
                 }
+                "identityStatus" -> {
+                    val state = obj["state"]?.jsonPrimitive?.content
+                        ?.takeIf { it == "berhasil" || it == "gagal" || it == "mencoba" }
+                    val reason = obj["reason"]?.jsonPrimitive?.content?.trim()?.take(160).orEmpty()
+                    if (state != null) {
+                        mainHandler.post { onIdentityStatus(accountId, state, reason) }
+                    }
+                }
                 "autoApproved" -> {
                     val clean = (obj["label"]?.jsonPrimitive?.content ?: "").trim().take(48)
                     if (clean.isNotEmpty()) {
@@ -155,6 +164,14 @@ class MuseJsBridge(
         val cleanEmail = email.trim().lowercase().takeIf { it.contains("@") && it.length <= 120 }
         if (avatar == null && cleanEmail == null) return
         runIfMuseOrigin { onIdentityUpdate(accountId, avatar, cleanEmail) }
+    }
+
+    @JavascriptInterface
+    fun reportIdentityStatus(state: String, reason: String) {
+        val cleanState = state.takeIf { it == "berhasil" || it == "gagal" || it == "mencoba" }
+            ?: return
+        val cleanReason = reason.trim().take(160)
+        runIfMuseOrigin { onIdentityStatus(accountId, cleanState, cleanReason) }
     }
 
     @JavascriptInterface

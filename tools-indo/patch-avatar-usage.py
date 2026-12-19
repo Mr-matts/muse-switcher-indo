@@ -54,6 +54,7 @@ BRIDGE_JS = r'''(function () {
   let avatarLastTry = 0;
   let avatarDoneAt = 0;
   let avatarBusy = false;
+  let lastIdentityStatusKey = "";
   let authCheckLastAt = 0;
   const installedNames = new Set();
   let lastInstalledKey = "";
@@ -109,6 +110,18 @@ BRIDGE_JS = r'''(function () {
       if (postBridge(payload)) return;
       if (window.MuseAndroid && typeof window.MuseAndroid.reportIdentity === "function") {
         window.MuseAndroid.reportIdentity(avatarDataUrl || "", apiEmail || "");
+      }
+    } catch (_) {}
+  }
+
+  function reportIdentityStatus(state, reason, force) {
+    try {
+      const key = state + "|" + (reason || "");
+      if (!force && key === lastIdentityStatusKey) return;
+      lastIdentityStatusKey = key;
+      if (postBridge({ type: "identityStatus", state: state, reason: reason || "" })) return;
+      if (window.MuseAndroid && typeof window.MuseAndroid.reportIdentityStatus === "function") {
+        window.MuseAndroid.reportIdentityStatus(state, reason || "");
       }
     } catch (_) {}
   }
@@ -205,6 +218,12 @@ BRIDGE_JS = r'''(function () {
       if (typeof node.picture === "string" && node.picture.startsWith("http")) {
         apiAvatarUrl = node.picture;
       }
+      for (const ak of ["avatarUrl", "profile_picture_url", "profilePictureUrl",
+                        "photo_url", "photoUrl", "profile_image_url", "image_url"]) {
+        if (typeof node[ak] === "string" && node[ak].startsWith("http")) {
+          apiAvatarUrl = node[ak];
+        }
+      }
       if (typeof node.email === "string" && /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(node.email.trim())) {
         apiEmail = node.email.trim().toLowerCase();
       }
@@ -248,7 +267,7 @@ BRIDGE_JS = r'''(function () {
     }
   }
 
-  const INSPECT_HINT_RE = /percent_used|percentUsed|quota_status|quotaStatus|usage_row_value_label|usageRowValueLabel|topup_balance|topupBalance|remaining_credits|credit_balance|out_of_credits|avatar_url|subscription|installed_skills|installedSkills|installed_plugins|installedPlugins/i;
+  const INSPECT_HINT_RE = /percent_used|percentUsed|quota_status|quotaStatus|usage_row_value_label|usageRowValueLabel|topup_balance|topupBalance|remaining_credits|credit_balance|out_of_credits|avatar_url|avatarUrl|profile_picture|photo_url|subscription|installed_skills|installedSkills|installed_plugins|installedPlugins/i;
 
   function inspectText(txt) {
     if (typeof txt !== "string" || txt.length < 2 || txt.length > 400000) return;
@@ -267,37 +286,111 @@ BRIDGE_JS = r'''(function () {
     }
     const pctM = txt.match(/\\?"(?:percentUsed|percent_used)\\?"\s*:\s*(\d+(?:\.\d+)?)/);
     if (pctM) reportUsage(parseFloat(pctM[1]), null);
-    const avM = txt.match(/\\?"(?:avatar_url|picture)\\?"\s*:\s*\\?"(https?:[^"\\]+)\\?"/);
+    const avM = txt.match(/\\?"(?:avatar_url|avatarUrl|picture|profile_picture_url|profilePictureUrl|photo_url|photoUrl)\\?"\s*:\s*\\?"(https?:[^"\\]+)\\?"/);
     if (avM) apiAvatarUrl = avM[1].replace(/\\u0026/g, "&").replace(/\\\//g, "/");
   }
 
-  // ---- Avatar: selector hatch + skor kandidat (pola v1.3.4 kita) ----
-  function findAvatarCandidate() {
+  // ---- Avatar/profil (indo.3) ----
+  // Laporan HP 2026-12-19 malam: profil tetap tidak keambil di indo.2.
+  // Akar paling mungkin dari kode: avatar Muse adalah elemen VIDEO
+  // animasi (hatch avatar), sedangkan probe indo.2 hanya mencari <img>;
+  // ditambah gerbang isVisible + ambang skor <4, gerbang isLogin di
+  // scanPage, dan apiAvatarUrl yang kalau fetch-nya gagal tidak pernah
+  // jatuh ke kandidat DOM. Sekarang porting extractLiveAvatar desktop
+  // upstream (video+img, canvas 72px, cek piksel terlihat, poster/blob)
+  // + kandidat skor pola v1.3.4 TANPA ambang + rantai fallback
+  // API -> DOM -> meta og:image -> __next_f/localStorage, fetch ->
+  // FileReader langsung (pola v1.3.4 yang terbukti di HP), dan status
+  // jujur berhasil/gagal + sebab dilaporkan ke aplikasi.
+  function canvasDariElemen(el) {
+    try {
+      const isVideo = el.tagName === "VIDEO";
+      const sw = isVideo ? el.videoWidth : el.naturalWidth;
+      const sh = isVideo ? el.videoHeight : el.naturalHeight;
+      if (!sw || !sh) return "";
+      const size = 128;
+      const c = document.createElement("canvas");
+      c.width = size; c.height = size;
+      const g = c.getContext("2d");
+      if (!g) return "";
+      const sisi = Math.min(sw, sh);
+      g.drawImage(el, (sw - sisi) / 2, (sh - sisi) / 2, sisi, sisi, 0, 0, size, size);
+      try {
+        const px = g.getImageData(0, 0, size, size).data;
+        let terlihat = 0;
+        for (let i = 3; i < px.length; i += 64) {
+          if (px[i] > 12) { terlihat++; if (terlihat >= 4) break; }
+        }
+        if (terlihat < 4) return "";
+      } catch (_) {}
+      let d = c.toDataURL("image/jpeg", 0.85);
+      if (!d || d.indexOf("data:image/") !== 0 || d.length < 32) d = c.toDataURL("image/png");
+      return (d && d.indexOf("data:image/") === 0 && d.length <= 190000) ? d : "";
+    } catch (_) { return ""; }
+  }
+
+  function extractLiveAvatar() {
     const selectors = [
-      '[data-hatch-media-owner="avatar-layer"] img',
+      '[data-hatch-media-owner="avatar-layer"]',
+      '[data-hatch-avatar-host]:not([data-hatch-avatar-host-hidden="true"]) video',
       '[data-hatch-avatar-host]:not([data-hatch-avatar-host-hidden="true"]) img',
+      '[data-hatch-avatar-host] video',
+      '[data-hatch-avatar-host] img',
+      '[data-hatch-avatar-media-static] video',
       '[data-hatch-avatar-media-static] img',
+      '[class*="hatch-avatar"] video',
       '[class*="hatch-avatar"] img',
       '[data-avatar-parity-side] img',
       '[data-testid*="avatar" i] img',
       'header [class*="avatar" i] img',
       'nav [class*="avatar" i] img',
+      'button[aria-label*="Profile" i] img',
+      'button[aria-label*="Account" i] img',
+      'button[aria-label*="Profil" i] img',
+      'button[aria-label*="Akun" i] img',
+      'img[src^="blob:"]',
       '[class*="avatar" i] img',
     ];
     for (const sel of selectors) {
-      try {
-        const els = document.querySelectorAll(sel);
-        for (const el of els) {
+      let list;
+      try { list = document.querySelectorAll(sel); } catch (_) { continue; }
+      for (const el of list) {
+        try {
           if (el.closest && el.closest(".landing-rebus-avatar-slot")) continue;
-          const src = el.currentSrc || el.src || "";
-          if (src && isVisible(el)) return { el: el, src: src };
-        }
-      } catch (_) {}
+          const r = el.getBoundingClientRect();
+          const isHatch = sel.indexOf("hatch") >= 0;
+          if (!isHatch && (r.width < 16 || r.height < 16 || r.width > 520 ||
+              Math.abs(r.width - r.height) > 64)) continue;
+          if (isHatch && r.width > 520) continue;
+          // Elemen layer bisa membungkus video/img di dalamnya.
+          let target = el;
+          if (el.tagName !== "VIDEO" && el.tagName !== "IMG") {
+            target = el.querySelector("video, img");
+            if (!target) continue;
+          }
+          if (target.tagName === "VIDEO" && target.readyState >= 2 && target.videoWidth > 0) {
+            const d = canvasDariElemen(target);
+            if (d) return { dataUrl: d, sumber: "video avatar halaman" };
+            if (target.poster) return { src: target.poster, el: target, sumber: "poster video avatar" };
+            continue;
+          }
+          if (target.tagName === "IMG" && target.complete && target.naturalWidth > 0) {
+            const d = canvasDariElemen(target);
+            if (d) return { dataUrl: d, sumber: "gambar avatar halaman" };
+            const src = target.currentSrc || target.src || "";
+            if (src) return { src: src, el: target, sumber: "gambar avatar halaman" };
+          }
+        } catch (_) {}
+      }
     }
+    return null;
+  }
+
+  function findAvatarCandidate() {
     const kandidat = [];
     function nilai(el, src) {
       if (!src) return;
-      const rendah = src.toLowerCase();
+      const rendah = String(src).toLowerCase();
       if (/logo|favicon|sprite/.test(rendah)) return;
       const r = el.getBoundingClientRect();
       if (r.width < 16 || r.width > 260 || r.height < 16 || r.height > 260) return;
@@ -328,6 +421,11 @@ BRIDGE_JS = r'''(function () {
       if (!src && im.srcset) src = im.srcset.split(",")[0].trim().split(" ")[0];
       nilai(im, src);
     }
+    const vids = document.querySelectorAll("video");
+    for (let v = 0; v < vids.length; v++) {
+      const vd = vids[v];
+      nilai(vd, vd.currentSrc || vd.src || vd.poster || "video");
+    }
     const semua = document.querySelectorAll("div,span,a,button");
     for (let j = 0; j < semua.length && j < 900; j++) {
       const el = semua[j];
@@ -339,75 +437,143 @@ BRIDGE_JS = r'''(function () {
     }
     if (!kandidat.length) return null;
     kandidat.sort(function (a, b) { return b.skor - a.skor; });
-    if (kandidat[0].skor < 4) return null;
+    // Tanpa ambang skor (pola v1.3.4 yang terbukti): kandidat terbaik
+    // selalu dicoba; ambang <4 di indo.2 ikut membuang avatar asli.
     return kandidat[0];
   }
 
-  function canvasDataUrl(gambar) {
+  function urlAvatarDariStorage() {
     try {
-      const c = document.createElement("canvas");
-      c.width = 128; c.height = 128;
-      const g = c.getContext("2d");
-      const sisi = Math.min(gambar.naturalWidth, gambar.naturalHeight);
-      if (!sisi) return "";
-      g.drawImage(gambar, (gambar.naturalWidth - sisi) / 2,
-        (gambar.naturalHeight - sisi) / 2, sisi, sisi, 0, 0, 128, 128);
-      return c.toDataURL("image/jpeg", 0.82);
-    } catch (_) { return ""; }
+      const meta = document.querySelector(
+        'meta[property="og:image"], meta[name="twitter:image"], meta[name="twitter:image:src"]');
+      const mc = meta && meta.getAttribute("content");
+      if (mc && /^https?:/.test(mc) && /avatar|profile|foto/i.test(mc)) return mc;
+    } catch (_) {}
+    try {
+      if (Array.isArray(self.__next_f)) {
+        for (let i = 0; i < self.__next_f.length && i < 200; i++) {
+          const e = self.__next_f[i];
+          const s = Array.isArray(e) && typeof e[1] === "string" ? e[1]
+            : (typeof e === "string" ? e : "");
+          if (!s || s.length > 400000) continue;
+          const m = s.match(/\\?"(?:avatar_url|avatarUrl|picture|profile_picture_url|profilePictureUrl|photo_url|photoUrl)\\?"\s*:\s*\\?"(https?:[^"\\]+)\\?"/);
+          if (m) return m[1].replace(/\\u0026/g, "&").replace(/\\\//g, "/");
+        }
+      }
+    } catch (_) {}
+    try {
+      for (const store of [localStorage, sessionStorage]) {
+        for (let i = 0; i < store.length && i < 200; i++) {
+          const k = store.key(i) || "";
+          if (!/avatar|profile|picture|foto/i.test(k)) continue;
+          const v = store.getItem(k) || "";
+          const m = v.match(/https?:\/\/[^\s"'\\]+/);
+          if (m) return m[0];
+          if (v.indexOf("data:image/") === 0 && v.length <= 190000) return v;
+        }
+      }
+    } catch (_) {}
+    return "";
   }
 
-  function tryAvatar() {
-    const now = Date.now();
-    if (avatarBusy) return;
-    if (avatarDoneAt && now - avatarDoneAt < 300000) return;
-    if (now - avatarLastTry < 15000) return;
-    avatarLastTry = now;
-    let cand = null;
-    if (apiAvatarUrl) cand = { el: null, src: apiAvatarUrl };
-    else cand = findAvatarCandidate();
-    if (!cand || !cand.src) {
-      if (apiEmail) reportIdentitySafe("");
-      return;
+  function ambilSrcJadiDataUrl(src, el, cb) {
+    if (!src) { cb(""); return; }
+    if (src.indexOf("data:image") === 0) { cb(src.length <= 190000 ? src : ""); return; }
+    if (el && (el.tagName === "VIDEO" || el.tagName === "IMG")) {
+      const d0 = canvasDariElemen(el);
+      if (d0) { cb(d0); return; }
     }
-    avatarBusy = true;
-    const selesai = function (dataUrl) {
-      avatarBusy = false;
-      if (dataUrl && dataUrl.startsWith("data:image")) {
-        avatarDoneAt = Date.now();
-        reportIdentitySafe(dataUrl);
-      }
-    };
-    if (cand.src.indexOf("data:image") === 0) { selesai(cand.src); return; }
     const viaCanvas = function () {
       const muat = new Image();
       muat.crossOrigin = "anonymous";
-      muat.onload = function () {
-        const d = canvasDataUrl(muat);
-        if (d) selesai(d);
-        else if (cand.el && cand.el.tagName === "IMG") selesai(canvasDataUrl(cand.el));
-        else selesai("");
-      };
+      muat.onload = function () { cb(canvasDariElemen(muat)); };
       muat.onerror = function () {
-        if (cand.el && cand.el.tagName === "IMG") selesai(canvasDataUrl(cand.el));
-        else selesai("");
+        if (el && el.tagName === "IMG") cb(canvasDariElemen(el));
+        else cb("");
       };
-      muat.src = cand.src;
+      muat.src = src;
     };
-    fetch(cand.src, { credentials: "include" })
+    // Pola v1.3.4: fetch -> FileReader langsung, tanpa decode canvas dulu.
+    fetch(src, { credentials: "include" })
       .then(function (r) { if (!r.ok) throw 0; return r.blob(); })
       .then(function (b) {
-        const url = URL.createObjectURL(b);
-        const muat = new Image();
-        muat.onload = function () {
-          const d = canvasDataUrl(muat);
-          URL.revokeObjectURL(url);
-          if (d) selesai(d); else viaCanvas();
+        if (!b || b.size === 0 || b.size > 140000) { viaCanvas(); return; }
+        const fr = new FileReader();
+        fr.onload = function () {
+          const d = String(fr.result || "");
+          if (d.indexOf("data:image/") === 0) cb(d);
+          else viaCanvas();
         };
-        muat.onerror = function () { URL.revokeObjectURL(url); viaCanvas(); };
-        muat.src = url;
+        fr.onerror = function () { viaCanvas(); };
+        fr.readAsDataURL(b);
       })
       .catch(function () { viaCanvas(); });
   }
+
+  function tryAvatar(force) {
+    const now = Date.now();
+    if (avatarBusy) return;
+    if (!force && avatarDoneAt && now - avatarDoneAt < 300000) return;
+    if (!force && now - avatarLastTry < 8000) return;
+    avatarLastTry = now;
+    avatarBusy = true;
+    const alasan = [];
+    const antrean = [];
+    try {
+      const live = extractLiveAvatar();
+      if (live && live.dataUrl) antrean.push({ dataUrl: live.dataUrl, sumber: live.sumber });
+      else if (live && live.src) antrean.push({ src: live.src, el: live.el, sumber: live.sumber });
+      else alasan.push("elemen avatar halaman tidak ketemu");
+    } catch (_) { alasan.push("probe elemen avatar error"); }
+    if (apiAvatarUrl) antrean.push({ src: apiAvatarUrl, el: null, sumber: "API halaman" });
+    try {
+      const cand = findAvatarCandidate();
+      if (cand && cand.src && cand.src !== apiAvatarUrl) {
+        antrean.push({ src: cand.src, el: cand.el, sumber: "kandidat gambar halaman" });
+      } else if (!cand) alasan.push("kandidat gambar tidak ada");
+    } catch (_) { alasan.push("probe kandidat error"); }
+    try {
+      const dariStorage = urlAvatarDariStorage();
+      if (dariStorage && dariStorage !== apiAvatarUrl) {
+        antrean.push({ src: dariStorage, el: null, sumber: "meta/storage halaman" });
+      }
+    } catch (_) {}
+    let idx = 0;
+    const lanjut = function () {
+      if (idx >= antrean.length) {
+        avatarBusy = false;
+        if (apiEmail) reportIdentitySafe("");
+        reportIdentityStatus("gagal",
+          alasan.join("; ") || "semua jalur avatar gagal diambil", !!force);
+        return;
+      }
+      const item = antrean[idx++];
+      const selesai = function (dataUrl) {
+        if (dataUrl && dataUrl.indexOf("data:image/") === 0) {
+          avatarBusy = false;
+          avatarDoneAt = Date.now();
+          lastIdentityKey = "";
+          reportIdentitySafe(dataUrl);
+          reportIdentityStatus("berhasil", item.sumber, !!force);
+        } else {
+          alasan.push(item.sumber + " gagal diambil");
+          lanjut();
+        }
+      };
+      if (item.dataUrl) selesai(item.dataUrl);
+      else ambilSrcJadiDataUrl(item.src, item.el, selesai);
+    };
+    lanjut();
+  }
+
+  // Tombol manual "Ambil ulang profil" di Pengaturan memanggil ini.
+  window.__museAmbilProfilPaksa = function () {
+    avatarDoneAt = 0;
+    avatarLastTry = 0;
+    reportIdentityStatus("mencoba", "diminta manual dari Pengaturan", true);
+    tryAvatar(true);
+    return "ok";
+  };
 
   function findApprovalCandidate() {
     const btns = Array.from(document.querySelectorAll('button, [role="button"]')).filter(isVisible);
@@ -513,8 +679,13 @@ BRIDGE_JS = r'''(function () {
 
       if (!isLogin) {
         scanDomQuota(bodyText);
-        tryAvatar();
         maybeAuthCheck(isLogin);
+      }
+      // Avatar dicoba walau heuristik login ragu (indo.2: gerbang ini
+      // bisa mematikan probe selamanya); hanya halaman login/auth asli
+      // yang dilewati.
+      if (!/\/login|\/auth|auth\.meta\.com/i.test(location.href)) {
+        tryAvatar(false);
       }
     } catch (_) {}
   }
@@ -999,7 +1170,8 @@ fun GrupMenuDialog(
 
 def ganti(path: pathlib.Path, lama: str, baru: str, wajib=True):
     teks = path.read_text()
-    if baru in teks or all((not ln.strip()) or ln in teks for ln in baru.splitlines()):
+    if baru in teks or all((not ln.strip()) or ln in teks or ln.replace(chr(92), chr(92)*2) in teks
+                           for ln in baru.splitlines()):
         return
     if lama not in teks:
         if wajib:
@@ -1930,6 +2102,138 @@ data class PersistedAppState(""")
             return
         }
         if (!WebDavSync.isTrustedUrl(url)) {""")
+
+    # 13. indo.3: status profil jujur + tombol manual "Ambil ulang profil"
+    # Laporan HP 2026-12-19 malam: profil tetap tidak keambil di indo.2.
+    # Bridge JS sekarang melaporkan berhasil/gagal + sebab; status
+    # disimpan per akun dan tampil di Pengaturan, tombol manual memaksa
+    # probe jalan lagi di WebView akun aktif.
+    ganti(KT / "data/Models.kt",
+          "    val installedItems: List<String> = emptyList(),",
+          "    val installedItems: List<String> = emptyList(),\n"
+          "    /** Status ambil foto profil terakhir: berhasil/gagal/mencoba + sebab. */\n"
+          "    val avatarStatus: String? = null,\n"
+          "    val avatarStatusAtMs: Long = 0,")
+    ganti(b,
+          "    private val onInstalledUpdate: (accountId: String, items: List<String>) -> Unit = { _, _ -> },\n)",
+          "    private val onInstalledUpdate: (accountId: String, items: List<String>) -> Unit = { _, _ -> },\n"
+          "    private val onIdentityStatus: (accountId: String, state: String, reason: String) -> Unit = { _, _, _ -> },\n)")
+    ganti(b,
+          '''                "autoApproved" -> {''',
+          '''                "identityStatus" -> {
+                    val state = obj["state"]?.jsonPrimitive?.content
+                        ?.takeIf { it == "berhasil" || it == "gagal" || it == "mencoba" }
+                    val reason = obj["reason"]?.jsonPrimitive?.content?.trim()?.take(160).orEmpty()
+                    if (state != null) {
+                        mainHandler.post { onIdentityStatus(accountId, state, reason) }
+                    }
+                }
+                "autoApproved" -> {''')
+    ganti(b,
+          """    @JavascriptInterface
+    fun reportAutoApproved(label: String) {""",
+          """    @JavascriptInterface
+    fun reportIdentityStatus(state: String, reason: String) {
+        val cleanState = state.takeIf { it == "berhasil" || it == "gagal" || it == "mencoba" }
+            ?: return
+        val cleanReason = reason.trim().take(160)
+        runIfMuseOrigin { onIdentityStatus(accountId, cleanState, cleanReason) }
+    }
+
+    @JavascriptInterface
+    fun reportAutoApproved(label: String) {""")
+    ganti(p,
+          "    private val onInstalledUpdate: (accountId: String, items: List<String>) -> Unit = { _, _ -> },\n)",
+          "    private val onInstalledUpdate: (accountId: String, items: List<String>) -> Unit = { _, _ -> },\n"
+          "    private val onIdentityStatus: (accountId: String, state: String, reason: String) -> Unit = { _, _, _ -> },\n)")
+    ganti(p,
+          "            onInstalledUpdate = onInstalledUpdate,\n        ).attachTo(wv)",
+          "            onInstalledUpdate = onInstalledUpdate,\n"
+          "            onIdentityStatus = onIdentityStatus,\n"
+          "        ).attachTo(wv)")
+    ganti(p,
+          "    fun reloadActive() {",
+          '''    /** Paksa ambil ulang foto profil akun aktif sekarang juga. */
+    fun ambilProfilPaksa(): Boolean {
+        val wv = activeWebView() ?: return false
+        // Suntik bridge dulu (kalau halaman belum sempat), lalu paksa probe.
+        wv.evaluateJavascript(bridgeScript, null)
+        wv.postDelayed({
+            wv.evaluateJavascript(
+                "window.__museAmbilProfilPaksa && window.__museAmbilProfilPaksa()",
+                null,
+            )
+        }, 400)
+        return true
+    }
+
+    fun reloadActive() {''')
+    ganti(ma,
+          "            onPageProgress = { accId, progress ->",
+          '''            onIdentityStatus = { accId, state, reason ->
+                val current = appState.accounts.firstOrNull { it.id == accId }
+                val teks = if (reason.isBlank()) state else "$state: $reason"
+                val sekarang = System.currentTimeMillis()
+                if (current != null &&
+                    (teks != current.avatarStatus || sekarang - current.avatarStatusAtMs > 60000)
+                ) {
+                    mutateAccount(accId) {
+                        it.copy(avatarStatus = teks, avatarStatusAtMs = sekarang)
+                    }
+                }
+            },
+            onPageProgress = { accId, progress ->''')
+    ganti(ma,
+          "                        onCheckUpdate = { runCheckUpdate() },",
+          '''                        profilStatusText = run {
+                            val aktif = appState.accounts.firstOrNull {
+                                it.id == appState.activeAccountId
+                            } ?: appState.accounts.firstOrNull()
+                            when {
+                                aktif == null -> "Belum ada akun."
+                                aktif.avatarUrl != null && aktif.avatarStatus == null ->
+                                    "Foto profil ${aktif.alias} sudah tersimpan."
+                                aktif.avatarStatus != null ->
+                                    "Akun ${aktif.alias}: ${aktif.avatarStatus}"
+                                else -> "Akun ${aktif.alias}: foto profil belum pernah " +
+                                    "berhasil diambil. Buka halaman Muse akun ini, " +
+                                    "lalu tap Ambil ulang profil."
+                            }
+                        },
+                        onAmbilProfil = {
+                            if (webViewPool.ambilProfilPaksa()) {
+                                showMessage("Mengambil ulang profil akun aktif…")
+                            } else {
+                                showMessage("Buka dulu akunnya, lalu coba lagi")
+                            }
+                        },
+                        onCheckUpdate = { runCheckUpdate() },''')
+    s = KT / "ui/SettingsScreen.kt"
+    ganti(s,
+          "    onCheckUpdate: () -> Unit,",
+          "    profilStatusText: String = \"\",\n"
+          "    onAmbilProfil: () -> Unit = {},\n"
+          "    onCheckUpdate: () -> Unit,")
+    ganti(s,
+          "            // 4. About & Update Card",
+          '''            SettingsSectionCard(
+                icon = Icons.Default.Info,
+                title = "Foto profil akun aktif",
+                subtitle = "Foto avatar sidebar diambil dari halaman Muse akun yang sedang dibuka",
+            ) {
+                Text(
+                    text = profilStatusText.ifBlank { "Status profil belum ada." },
+                    style = MaterialTheme.typography.bodyMedium,
+                )
+                Spacer(Modifier.height(10.dp))
+                Button(
+                    onClick = onAmbilProfil,
+                    shape = RoundedCornerShape(10.dp),
+                    modifier = Modifier.fillMaxWidth(),
+                ) { Text("Ambil ulang profil") }
+            }
+
+            // 4. About & Update Card''')
 
     print("patch avatar+usage+repo+keyboard+grup+clone-update selesai")
 

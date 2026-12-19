@@ -37,6 +37,9 @@ data class AccountRecord(
     val avatarUrl: String? = null,
     /** Repo/skill/plugin terpasang yang terbaca dari halaman Muse akun ini. */
     val installedItems: List<String> = emptyList(),
+    /** Status ambil foto profil terakhir: berhasil/gagal/mencoba + sebab. */
+    val avatarStatus: String? = null,
+    val avatarStatusAtMs: Long = 0,
     val createdAtMs: Long = System.currentTimeMillis(),
     val authState: String = "unknown", // "ok" | "logged_out" | "unknown"
     val botState: String = "idle", // "idle" | "working" | "needs_auth"

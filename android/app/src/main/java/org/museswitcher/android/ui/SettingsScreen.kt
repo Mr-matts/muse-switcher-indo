@@ -82,6 +82,8 @@ fun SettingsScreen(
     onPushWebDav: (WebDavConfig, String) -> Unit,
     onPickImportBackup: () -> Unit,
     onPickExportBackup: () -> Unit,
+    profilStatusText: String = "",
+    onAmbilProfil: () -> Unit = {},
     onCheckUpdate: () -> Unit,
     onOpenUrl: (String) -> Unit,
 ) {
@@ -367,6 +369,23 @@ fun SettingsScreen(
                             .background(if (multiProfileSupported) AtelierOnline else AtelierWarn)
                     )
                 }
+            }
+
+            SettingsSectionCard(
+                icon = Icons.Default.Info,
+                title = "Foto profil akun aktif",
+                subtitle = "Foto avatar sidebar diambil dari halaman Muse akun yang sedang dibuka",
+            ) {
+                Text(
+                    text = profilStatusText.ifBlank { "Status profil belum ada." },
+                    style = MaterialTheme.typography.bodyMedium,
+                )
+                Spacer(Modifier.height(10.dp))
+                Button(
+                    onClick = onAmbilProfil,
+                    shape = RoundedCornerShape(10.dp),
+                    modifier = Modifier.fillMaxWidth(),
+                ) { Text("Ambil ulang profil") }
             }
 
             // 4. About & Update Card

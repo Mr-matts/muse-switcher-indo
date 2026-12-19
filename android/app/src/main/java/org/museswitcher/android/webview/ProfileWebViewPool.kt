@@ -49,6 +49,7 @@ class ProfileWebViewPool(
     private val onToast: (String) -> Unit,
     private val onIdentityUpdate: (accountId: String, avatarDataUrl: String?, email: String?) -> Unit = { _, _, _ -> },
     private val onInstalledUpdate: (accountId: String, items: List<String>) -> Unit = { _, _ -> },
+    private val onIdentityStatus: (accountId: String, state: String, reason: String) -> Unit = { _, _, _ -> },
 ) {
     companion object {
         const val MUSE_HOME_URL = "https://muse.ai/"
@@ -267,6 +268,20 @@ class ProfileWebViewPool(
         handler.postDelayed({ poll() }, 5000)
     }
 
+    /** Paksa ambil ulang foto profil akun aktif sekarang juga. */
+    fun ambilProfilPaksa(): Boolean {
+        val wv = activeWebView() ?: return false
+        // Suntik bridge dulu (kalau halaman belum sempat), lalu paksa probe.
+        wv.evaluateJavascript(bridgeScript, null)
+        wv.postDelayed({
+            wv.evaluateJavascript(
+                "window.__museAmbilProfilPaksa && window.__museAmbilProfilPaksa()",
+                null,
+            )
+        }, 400)
+        return true
+    }
+
     fun reloadActive() {
         activeWebView()?.reload()
     }
@@ -421,6 +436,7 @@ class ProfileWebViewPool(
             onAutoApproved = onAutoApproved,
             onIdentityUpdate = onIdentityUpdate,
             onInstalledUpdate = onInstalledUpdate,
+            onIdentityStatus = onIdentityStatus,
         ).attachTo(wv)
 
         // Suntik bridge sejak document-start supaya fetch subscription/usage
