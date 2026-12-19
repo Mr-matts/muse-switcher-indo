@@ -107,6 +107,22 @@
     };
     if (extra) Object.assign(obj, extra);
     reportQuotaSafe(obj);
+    try { localStorage.setItem("__muse_cached_quota_indo__", JSON.stringify(obj)); } catch (_) {}
+    reportUsageStatus("berhasil", "sisa " + obj.remainingPercent + "%" +
+      (obj.resetText ? ", " + obj.resetText.toLowerCase() : ""));
+  }
+
+  let lastUsageStatusKey = "";
+  function reportUsageStatus(state, reason, force) {
+    try {
+      const key = state + "|" + (reason || "");
+      if (!force && key === lastUsageStatusKey) return;
+      lastUsageStatusKey = key;
+      if (postBridge({ type: "usageStatus", state: state, reason: reason || "" })) return;
+      if (window.MuseAndroid && typeof window.MuseAndroid.reportUsageStatus === "function") {
+        window.MuseAndroid.reportUsageStatus(state, reason || "");
+      }
+    } catch (_) {}
   }
 
   const SKIP_KEYS = new Set([
@@ -145,7 +161,13 @@
         if (!Number.isNaN(d.getTime())) {
           extra.resetText = "Reset " + d.getDate() + "/" + (d.getMonth() + 1);
         }
-      } else if (typeof s.statusSubtitle === "string" && s.statusSubtitle.trim()) {
+      } else if (typeof rawReset === "string" && rawReset.trim()) {
+        const d = new Date(rawReset);
+        if (!Number.isNaN(d.getTime())) {
+          extra.resetText = "Reset " + d.getDate() + "/" + (d.getMonth() + 1);
+        }
+      }
+      if (!extra.resetText && typeof s.statusSubtitle === "string" && s.statusSubtitle.trim()) {
         extra.resetText = s.statusSubtitle.trim().slice(0, 64);
       }
       const topupBal = typeof s.topupBalance === "number" ? s.topupBalance : s.topup_balance;
@@ -157,6 +179,11 @@
         reportUsage(0, extra);
       } else if (typeof rawPct === "number" && Number.isFinite(rawPct)) {
         reportUsage(rawPct, extra);
+      } else if (typeof s.usageRowValueLabel === "string" &&
+                 /\d{1,3}\s*%/.test(s.usageRowValueLabel)) {
+        const mp = s.usageRowValueLabel.match(/(\d{1,3})\s*%/);
+        const pctLabel = parseInt(mp[1], 10);
+        reportUsage(/sisa|remaining/i.test(s.usageRowValueLabel) ? 100 - pctLabel : pctLabel, extra);
       } else if (qStatus === "DEPLETED") {
         reportUsage(100, extra);
       }
@@ -255,6 +282,196 @@
     const avM = txt.match(/\\?"(?:avatar_url|avatarUrl|picture|profile_picture_url|profilePictureUrl|photo_url|photoUrl)\\?"\s*:\s*\\?"(https?:[^"\\]+)\\?"/);
     if (avM) apiAvatarUrl = avM[1].replace(/\\u0026/g, "&").replace(/\\\//g, "/");
   }
+
+  // ---- Usage aktif (indo.5): porting jalur desktop upstream ----
+  // Laporan HP 2026-12-19 malam: usage mingguan belum kebaca di sidebar
+  // padahal avatar sudah tampil. Akar: bridge Android cuma PASIF
+  // mengintip fetch/XHR halaman; data subscription tidak selalu lewat
+  // fetch yang tertangkap (server action + WebSocket). Desktop upstream
+  // AKTIF memanggil fetchSubscriptionAction lewat runtime TURBOPACK
+  // (__museRefreshBackendQuota) + mengintip WebSocket. Itu yang
+  // diporting di sini, hasil diarahkan ke reportUsage yang sama.
+  let usageFetchedAt = 0;
+  let usageInflight = false;
+  let usageScriptsScanned = false;
+
+  function scanTpChunk(chunk) {
+    if (!Array.isArray(chunk)) return;
+    if (window.__museSubActionId && window.__musePreloadModId && window.__museSubModId) return;
+    for (let i = 0; i < chunk.length; i++) {
+      const item = chunk[i];
+      if (Array.isArray(item)) { scanTpChunk(item); continue; }
+      if (typeof item === "function") {
+        let src = "";
+        try { src = Function.prototype.toString.call(item); } catch (_) { continue; }
+        if (src.includes("fetchSubscriptionAction")) {
+          const mAct = src.match(/createServerReference\)\("([0-9a-f]{32,64})"[^)]*"fetchSubscriptionAction"\)/);
+          if (mAct) window.__museSubActionId = mAct[1];
+          if (i > 0 && typeof chunk[i - 1] === "number") window.__museSubModId = chunk[i - 1];
+        }
+        if (src.includes("preloadHatchSettingsData")) {
+          const mPre = src.match(/\.A\((\d+)\)\.then\(\(\{preloadHatchSettingsData\b/);
+          if (mPre) window.__musePreloadModId = parseInt(mPre[1], 10);
+        }
+      }
+    }
+  }
+
+  try {
+    const tpArr = Array.isArray(globalThis.TURBOPACK) ? globalThis.TURBOPACK : [];
+    try { tpArr.forEach(scanTpChunk); } catch (_) {}
+    const origArrPush = Array.prototype.push;
+    tpArr.push = function (...items) {
+      try { items.forEach(scanTpChunk); } catch (_) {}
+      return origArrPush.apply(this, items);
+    };
+    let tpRuntime = (!Array.isArray(globalThis.TURBOPACK) && globalThis.TURBOPACK)
+      ? globalThis.TURBOPACK : null;
+    if (tpRuntime && typeof tpRuntime.push === "function") {
+      const origObjPush = tpRuntime.push.bind(tpRuntime);
+      tpRuntime.push = function (...items) {
+        try { items.forEach(scanTpChunk); } catch (_) {}
+        return origObjPush(...items);
+      };
+    } else {
+      Object.defineProperty(globalThis, "TURBOPACK", {
+        configurable: true,
+        enumerable: true,
+        get() { return tpRuntime || tpArr; },
+        set(val) {
+          if (val && typeof val === "object" && !Array.isArray(val) &&
+              typeof val.push === "function") {
+            const origPush = val.push.bind(val);
+            val.push = function (...items) {
+              try { items.forEach(scanTpChunk); } catch (_) {}
+              return origPush(...items);
+            };
+            tpRuntime = val;
+            setTimeout(() => { refreshBackendQuota(false); }, 1200);
+          } else {
+            tpRuntime = val;
+          }
+        },
+      });
+    }
+  } catch (_) {}
+
+  function quotaBaruSaja() {
+    return usageFetchedAt > 0 && Date.now() - usageFetchedAt < 90000;
+  }
+
+  async function refreshBackendQuota(force) {
+    if (usageInflight) return;
+    if (!force && quotaBaruSaja()) return;
+    if (/\/login|\/auth|auth\.meta\.com/i.test(location.href)) {
+      if (force) reportUsageStatus("gagal", "halaman login, usage belum bisa diambil", true);
+      return;
+    }
+    const tpGlobal = globalThis.TURBOPACK;
+    if (!tpGlobal || Array.isArray(tpGlobal) || typeof tpGlobal.push !== "function") {
+      if (force) reportUsageStatus("gagal", "runtime halaman belum siap, coba lagi sebentar", true);
+      return;
+    }
+    usageInflight = true;
+    const sebelum = lastQuotaKey;
+    try {
+      if (!window.__museTp) {
+        tpGlobal.push(["__muse_init__", 999999991, (ctx) => { window.__museTp = ctx; }]);
+        tpGlobal.push(["__muse_run__", { otherChunks: [], runtimeModuleIds: [999999991] }]);
+      }
+      const tp = window.__museTp;
+      if (!tp) throw new Error("runtime tidak menjawab");
+      if (!window.__museSubModId && !window.__musePreloadModId && !usageScriptsScanned) {
+        usageScriptsScanned = true;
+        for (const sc of Array.from(document.querySelectorAll('script[src*="/_next/static/"]'))) {
+          if (!sc.src) continue;
+          try {
+            const txt = await fetch(sc.src, { cache: "force-cache" }).then((r) => r.text());
+            const mPre = txt.match(/\.A\((\d+)\)\.then\(\(\{preloadHatchSettingsData\b/);
+            if (mPre) window.__musePreloadModId = parseInt(mPre[1], 10);
+            const mAct = txt.match(/createServerReference\)\("([0-9a-f]{32,64})"[^)]*"fetchSubscriptionAction"\)/);
+            if (mAct) window.__museSubActionId = mAct[1];
+            if (window.__musePreloadModId && window.__museSubActionId) break;
+          } catch (_) {}
+        }
+      }
+      if (!window.__museSubModId && window.__musePreloadModId && typeof tp.A === "function") {
+        await tp.A(window.__musePreloadModId).catch(() => {});
+      }
+      if (window.__museSubModId && typeof tp.i === "function") {
+        const mod = tp.i(window.__museSubModId);
+        const fn = mod && (mod.f || mod.default ||
+          Object.values(mod).find((x) => typeof x === "function"));
+        if (typeof fn === "function") {
+          const res = await fn({ includeAgreement: true });
+          inspectNode(res, 0);
+          if (lastQuotaKey !== sebelum) { usageFetchedAt = Date.now(); return; }
+        }
+      }
+      let callServerFn = null;
+      if (tp.c && typeof tp.c.values === "function") {
+        for (const m of tp.c.values()) {
+          if (m && m.exports && typeof m.exports.callServer === "function") {
+            callServerFn = m.exports.callServer;
+            break;
+          }
+        }
+      }
+      const aid = window.__museSubActionId || "40e0249eeae158685b6a8d0c3b203f53dd4f2c7d63";
+      if (callServerFn && aid) {
+        const res = await callServerFn(aid, [{ includeAgreement: true }]);
+        inspectNode(res, 0);
+        if (lastQuotaKey !== sebelum) { usageFetchedAt = Date.now(); return; }
+      }
+      reportUsageStatus("gagal",
+        "server action subscription tidak mengembalikan usage", force);
+    } catch (err) {
+      const msg = String((err && (err.message || err)) || err).slice(0, 100);
+      reportUsageStatus("gagal", "ambil usage gagal: " + msg, force);
+    } finally {
+      usageInflight = false;
+    }
+  }
+
+  window.__museAmbilUsagePaksa = function () {
+    usageFetchedAt = 0;
+    reportUsageStatus("mencoba", "mengambil usage mingguan akun aktif", true);
+    try {
+      const cache = localStorage.getItem("__muse_cached_quota_indo__");
+      if (cache) {
+        const obj = JSON.parse(cache);
+        if (obj && typeof obj.remainingPercent === "number") reportQuotaSafe(obj);
+      }
+    } catch (_) {}
+    refreshBackendQuota(true);
+    maybeAuthCheck(false);
+    return "ok";
+  };
+
+  // Intersepsi WebSocket pola desktop: usage bisa datang lewat WS.
+  try {
+    const OrigWS = window.WebSocket;
+    if (typeof OrigWS === "function") {
+      const WS_QUOTA_RE = /percent_used|percentUsed|quota_status|quotaStatus|usage_row_value_label|usageRowValueLabel|topup_balance|topupBalance|remaining_credits|credit_balance|out_of_credits/;
+      let lastWsInspectAt = 0;
+      window.WebSocket = new Proxy(OrigWS, {
+        construct(target, args, newTarget) {
+          const ws = Reflect.construct(target, args, newTarget);
+          ws.addEventListener("message", (ev) => {
+            const data = ev.data;
+            if (typeof data !== "string" || data.length < 16 || data.length > 120000) return;
+            const now = Date.now();
+            if (now - lastWsInspectAt < 3000) return;
+            if (WS_QUOTA_RE.test(data)) {
+              lastWsInspectAt = now;
+              inspectText(data);
+            }
+          });
+          return ws;
+        },
+      });
+    }
+  } catch (_) {}
 
   // ---- Avatar/profil (indo.3) ----
   // Laporan HP 2026-12-19 malam: profil tetap tidak keambil di indo.2.
@@ -646,6 +863,7 @@
       if (!isLogin) {
         scanDomQuota(bodyText);
         maybeAuthCheck(isLogin);
+        refreshBackendQuota(false);
       }
       // Avatar dicoba walau heuristik login ragu (indo.2: gerbang ini
       // bisa mematikan probe selamanya); hanya halaman login/auth asli

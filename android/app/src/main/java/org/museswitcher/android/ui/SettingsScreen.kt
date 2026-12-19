@@ -84,6 +84,8 @@ fun SettingsScreen(
     onPickExportBackup: () -> Unit,
     profilStatusText: String = "",
     onAmbilProfil: () -> Unit = {},
+    usageStatusText: String = "",
+    onAmbilUsage: () -> Unit = {},
     onCheckUpdate: () -> Unit,
     onOpenUrl: (String) -> Unit,
 ) {
@@ -386,6 +388,23 @@ fun SettingsScreen(
                     shape = RoundedCornerShape(10.dp),
                     modifier = Modifier.fillMaxWidth(),
                 ) { Text("Ambil ulang profil") }
+            }
+
+            SettingsSectionCard(
+                icon = Icons.Default.Info,
+                title = "Usage mingguan akun aktif",
+                subtitle = "Sisa kuota mingguan diambil dari halaman Muse akun yang sedang dibuka",
+            ) {
+                Text(
+                    text = usageStatusText.ifBlank { "Status usage belum ada." },
+                    style = MaterialTheme.typography.bodyMedium,
+                )
+                Spacer(Modifier.height(10.dp))
+                Button(
+                    onClick = onAmbilUsage,
+                    shape = RoundedCornerShape(10.dp),
+                    modifier = Modifier.fillMaxWidth(),
+                ) { Text("Ambil ulang usage") }
             }
 
             // 4. About & Update Card

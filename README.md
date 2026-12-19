@@ -21,7 +21,7 @@ notifikasi versi baru, dan tombol "Unduh & install versi baru" di
 Pengaturan mengunduh APK clone yang sesuai package-nya lalu membuka
 installer (install menimpa clone itu sendiri, sesi aman).
 
-## Perbaikan versi Indo (v1.9.1-indo.2 s.d. indo.4)
+## Perbaikan versi Indo (v1.9.1-indo.2 s.d. indo.5)
 
 - Seluruh UI Bahasa Indonesia.
 - Foto avatar akun tampil di sidebar (diambil dari halaman Muse).
@@ -38,6 +38,18 @@ installer (install menimpa clone itu sendiri, sesi aman).
   benar-benar dipakai WebView saat akun itu aktif + tombol Tes proxy,
   dan impor profil WireGuard .conf (parse + simpan terenkripsi;
   VPN sistem belum diaktifkan dari aplikasi ini, status jujur di UI).
+- Header atas tanpa ikon Home, tinggal refresh (indo.5). Gear
+  Pengaturan pindah ke menu bawah sidebar (Proxy/VPN, Grup,
+  Pengaturan, Repo).
+- Usage mingguan diperbaiki (indo.5): bridge aktif memanggil server
+  action subscription lewat runtime TURBOPACK pola desktop upstream
+  + intersepsi WebSocket; sisa % + reset tampil di kartu akun sidebar
+  dengan bar, status berhasil/gagal + tombol Ambil ulang usage di
+  Pengaturan.
+- UI tidak flat (indo.5): gradasi + shadow/elevasi kartu akun, menu,
+  header, chip akun; logo Muse Switcher di heading sidebar.
+- Toggle tema Gelap/Terang di menu bawah sidebar (indo.5), pilihan
+  tersimpan, default gelap.
 
 ## Build sendiri
 
@@ -48,7 +60,7 @@ sediakan lewat environment variable `ANDROID_KEYSTORE_PATH`,
 ```bash
 cd android
 gradle assembleRelease -x lintVitalAnalyzeRelease \
-  -PappVersionName=1.9.1-indo.4 -PappVersionCode=10914 \
+  -PappVersionName=1.9.1-indo.5 -PappVersionCode=10915 \
   -PappApplicationId=org.museswitcher.android \
   -PappLabel="Muse Switcher"
 ```

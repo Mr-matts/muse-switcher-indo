@@ -2,6 +2,7 @@ package org.museswitcher.android.ui
 
 import android.widget.FrameLayout
 import androidx.compose.foundation.Image
+import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -29,14 +30,16 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.CloudDownload
+import androidx.compose.material.icons.filled.DarkMode
+import androidx.compose.material.icons.filled.LightMode
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Edit
-import androidx.compose.material.icons.filled.Home
 import androidx.compose.material.icons.filled.Menu
 import androidx.compose.material.icons.filled.PushPin
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.DrawerState
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
@@ -50,12 +53,15 @@ import androidx.compose.material3.Scaffold
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.shadow
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.graphicsLayer
@@ -90,8 +96,9 @@ fun MainScreen(
     onTogglePin: (AccountRecord) -> Unit,
     onDeleteAccount: (AccountRecord) -> Unit,
     onReload: () -> Unit,
-    onGoHome: () -> Unit,
     onOpenSettings: () -> Unit,
+    darkMode: String = "dark",
+    onToggleTheme: (Boolean) -> Unit = {},
     onQuickImportBackup: () -> Unit,
     installedFromBackup: List<String> = emptyList(),
     onSendRepoCommand: (AccountRecord, String) -> Unit = { _, _ -> },
@@ -108,6 +115,9 @@ fun MainScreen(
     onPickWireGuardFile: (AccountRecord) -> Unit = {},
     onDeleteWireGuard: (AccountRecord) -> Unit = {},
     onOpenWireGuardApp: () -> Unit = {},
+    warpEnabled: Boolean = false,
+    warpStatus: String? = null,
+    onToggleWarp: (Boolean) -> Unit = {},
 ) {
     val sortedAccounts = accounts.sortedWith(
         compareByDescending<AccountRecord> { it.pinned }.thenBy { it.createdAtMs }
@@ -128,6 +138,15 @@ fun MainScreen(
                 Column(
                     modifier = Modifier
                         .fillMaxSize()
+                        .background(
+                            Brush.verticalGradient(
+                                listOf(
+                                    MaterialTheme.colorScheme.surfaceContainerHigh,
+                                    MaterialTheme.colorScheme.background,
+                                    MaterialTheme.colorScheme.surfaceContainerLow,
+                                )
+                            )
+                        )
                         .statusBarsPadding()
                         .navigationBarsPadding()
                         .padding(horizontal = 14.dp, vertical = 12.dp),
@@ -137,20 +156,48 @@ fun MainScreen(
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.SpaceBetween,
                     ) {
-                        Column {
-                            Text(
-                                text = "Muse Switcher",
-                                style = MaterialTheme.typography.titleMedium,
-                                fontWeight = FontWeight.Bold,
-                            )
-                            Text(
-                                text = "${accounts.size} akun wadah terpisah",
-                                style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            )
-                        }
-                        IconButton(onClick = onOpenSettings) {
-                            Icon(Icons.Default.Settings, contentDescription = "Pengaturan")
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Box(
+                                modifier = Modifier
+                                    .size(42.dp)
+                                    .shadow(6.dp, RoundedCornerShape(12.dp))
+                                    .clip(RoundedCornerShape(12.dp))
+                                    .background(
+                                        Brush.linearGradient(
+                                            listOf(
+                                                MaterialTheme.colorScheme.primaryContainer,
+                                                MaterialTheme.colorScheme.surface,
+                                            )
+                                        )
+                                    )
+                                    .border(
+                                        1.dp,
+                                        MaterialTheme.colorScheme.primary.copy(alpha = 0.45f),
+                                        RoundedCornerShape(12.dp),
+                                    ),
+                                contentAlignment = Alignment.Center,
+                            ) {
+                                Image(
+                                    painter = painterResource(id = R.mipmap.ic_launcher_foreground),
+                                    contentDescription = "Logo Muse Switcher",
+                                    modifier = Modifier
+                                        .fillMaxSize()
+                                        .graphicsLayer(scaleX = 1.55f, scaleY = 1.55f),
+                                )
+                            }
+                            Spacer(Modifier.width(10.dp))
+                            Column {
+                                Text(
+                                    text = "Muse Switcher",
+                                    style = MaterialTheme.typography.titleMedium,
+                                    fontWeight = FontWeight.Bold,
+                                )
+                                Text(
+                                    text = "${accounts.size} akun wadah terpisah",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                            }
                         }
                     }
 
@@ -160,7 +207,11 @@ fun MainScreen(
                         horizontalArrangement = Arrangement.spacedBy(8.dp),
                         modifier = Modifier.fillMaxWidth(),
                     ) {
-                        Button(onClick = onAddAccount, modifier = Modifier.weight(1f)) {
+                        Button(
+                            onClick = onAddAccount,
+                            modifier = Modifier.weight(1f).shadow(4.dp, RoundedCornerShape(12.dp)),
+                            elevation = ButtonDefaults.buttonElevation(defaultElevation = 4.dp),
+                        ) {
                             Icon(Icons.Default.Add, contentDescription = null, modifier = Modifier.size(16.dp))
                             Spacer(Modifier.width(4.dp))
                             Text("Tambah akun")
@@ -195,23 +246,93 @@ fun MainScreen(
                     Spacer(Modifier.height(8.dp))
                     HorizontalDivider()
                     Spacer(Modifier.height(8.dp))
+                    val gelapAktif = when (darkMode) {
+                        "dark" -> true
+                        "light" -> false
+                        else -> isSystemInDarkTheme()
+                    }
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .shadow(3.dp, RoundedCornerShape(12.dp))
+                            .clip(RoundedCornerShape(12.dp))
+                            .background(
+                                Brush.horizontalGradient(
+                                    listOf(
+                                        MaterialTheme.colorScheme.surfaceContainerHigh,
+                                        MaterialTheme.colorScheme.surface,
+                                    )
+                                )
+                            )
+                            .border(
+                                1.dp,
+                                MaterialTheme.colorScheme.outline.copy(alpha = 0.7f),
+                                RoundedCornerShape(12.dp),
+                            )
+                            .padding(horizontal = 12.dp, vertical = 4.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Icon(
+                            if (gelapAktif) Icons.Default.DarkMode else Icons.Default.LightMode,
+                            contentDescription = null,
+                            modifier = Modifier.size(18.dp),
+                            tint = MaterialTheme.colorScheme.primary,
+                        )
+                        Spacer(Modifier.width(8.dp))
+                        Text(
+                            if (gelapAktif) "Tema Gelap" else "Tema Terang",
+                            modifier = Modifier.weight(1f),
+                            style = MaterialTheme.typography.bodyMedium,
+                            fontWeight = FontWeight.Medium,
+                        )
+                        Switch(checked = gelapAktif, onCheckedChange = onToggleTheme)
+                    }
+                    Spacer(Modifier.height(8.dp))
+                    OutlinedButton(
+                        onClick = onOpenSettings,
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Text("Pengaturan")
+                    }
+                    Spacer(Modifier.height(8.dp))
                     OutlinedButton(
                         onClick = { showProxyVpnMenu.value = true },
-                        modifier = Modifier.fillMaxWidth(),
+                        modifier = Modifier.fillMaxWidth().shadow(3.dp, RoundedCornerShape(12.dp)),
+                        colors = ButtonDefaults.outlinedButtonColors(
+                            containerColor = MaterialTheme.colorScheme.surfaceContainerHigh.copy(alpha = 0.65f),
+                        ),
                     ) {
                         Text("Proxy/VPN")
                     }
                     Spacer(Modifier.height(8.dp))
                     OutlinedButton(
                         onClick = { showGrupMenu.value = true },
-                        modifier = Modifier.fillMaxWidth(),
+                        modifier = Modifier.fillMaxWidth().shadow(3.dp, RoundedCornerShape(12.dp)),
+                        colors = ButtonDefaults.outlinedButtonColors(
+                            containerColor = MaterialTheme.colorScheme.surfaceContainerHigh.copy(alpha = 0.65f),
+                        ),
                     ) {
                         Text("Grup")
                     }
                     Spacer(Modifier.height(8.dp))
                     OutlinedButton(
+                        onClick = onOpenSettings,
+                        modifier = Modifier.fillMaxWidth().shadow(3.dp, RoundedCornerShape(12.dp)),
+                        colors = ButtonDefaults.outlinedButtonColors(
+                            containerColor = MaterialTheme.colorScheme.surfaceContainerHigh.copy(alpha = 0.65f),
+                        ),
+                    ) {
+                        Icon(Icons.Default.Settings, contentDescription = null, modifier = Modifier.size(16.dp))
+                        Spacer(Modifier.width(6.dp))
+                        Text("Pengaturan")
+                    }
+                    Spacer(Modifier.height(8.dp))
+                    OutlinedButton(
                         onClick = { showRepoMenu.value = true },
-                        modifier = Modifier.fillMaxWidth(),
+                        modifier = Modifier.fillMaxWidth().shadow(3.dp, RoundedCornerShape(12.dp)),
+                        colors = ButtonDefaults.outlinedButtonColors(
+                            containerColor = MaterialTheme.colorScheme.surfaceContainerHigh.copy(alpha = 0.65f),
+                        ),
                     ) {
                         Text("Repo")
                     }
@@ -226,6 +347,9 @@ fun MainScreen(
                             onPickWireGuardFile = onPickWireGuardFile,
                             onDeleteWireGuard = onDeleteWireGuard,
                             onOpenWireGuardApp = onOpenWireGuardApp,
+                            warpEnabled = warpEnabled,
+                            warpStatus = warpStatus,
+                            onToggleWarp = onToggleWarp,
                         )
                     }
                     if (showGrupMenu.value) {
@@ -266,9 +390,21 @@ fun MainScreen(
             topBar = {
                 Surface(
                     color = MaterialTheme.colorScheme.background,
-                    tonalElevation = 1.dp,
+                    tonalElevation = 3.dp,
+                    shadowElevation = 6.dp,
                 ) {
-                    Column(modifier = Modifier.statusBarsPadding()) {
+                    Column(
+                        modifier = Modifier
+                            .background(
+                                Brush.verticalGradient(
+                                    listOf(
+                                        MaterialTheme.colorScheme.surfaceContainerHigh,
+                                        MaterialTheme.colorScheme.background,
+                                    )
+                                )
+                            )
+                            .statusBarsPadding()
+                    ) {
                         Row(
                             modifier = Modifier
                                 .fillMaxWidth()
@@ -358,14 +494,8 @@ fun MainScreen(
                                 }
                             }
 
-                            IconButton(onClick = onGoHome, modifier = Modifier.size(36.dp)) {
-                                Icon(Icons.Default.Home, contentDescription = "Beranda", modifier = Modifier.size(20.dp))
-                            }
                             IconButton(onClick = onReload, modifier = Modifier.size(36.dp)) {
                                 Icon(Icons.Default.Refresh, contentDescription = "Muat ulang", modifier = Modifier.size(20.dp))
-                            }
-                            IconButton(onClick = onOpenSettings, modifier = Modifier.size(36.dp)) {
-                                Icon(Icons.Default.Settings, contentDescription = "Pengaturan", modifier = Modifier.size(20.dp))
                             }
                         }
 
@@ -426,6 +556,7 @@ fun MainScreen(
                                     }
                                     Row(
                                         modifier = Modifier
+                                            .shadow(3.dp, RoundedCornerShape(99.dp))
                                             .clip(RoundedCornerShape(99.dp))
                                             .background(bg)
                                             .border(1.dp, borderCol, RoundedCornerShape(99.dp))
@@ -500,14 +631,30 @@ private fun DrawerAccountCard(
     onTogglePin: () -> Unit,
     onDelete: () -> Unit,
 ) {
-    val bg = if (isActive) MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.55f) else MaterialTheme.colorScheme.surface
-    val border = if (isActive) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.outline
+    val border = if (isActive) MaterialTheme.colorScheme.primary
+        else MaterialTheme.colorScheme.outline.copy(alpha = 0.75f)
+    val gradasi = if (isActive) {
+        Brush.linearGradient(
+            listOf(
+                MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.85f),
+                MaterialTheme.colorScheme.surfaceContainerHigh,
+            )
+        )
+    } else {
+        Brush.linearGradient(
+            listOf(
+                MaterialTheme.colorScheme.surfaceContainerHigh,
+                MaterialTheme.colorScheme.surface,
+            )
+        )
+    }
     Column(
         modifier = Modifier
             .fillMaxWidth()
-            .clip(RoundedCornerShape(12.dp))
-            .background(bg)
-            .border(1.dp, border, RoundedCornerShape(12.dp))
+            .shadow(if (isActive) 7.dp else 4.dp, RoundedCornerShape(14.dp))
+            .clip(RoundedCornerShape(14.dp))
+            .background(gradasi)
+            .border(1.dp, border, RoundedCornerShape(14.dp))
             .clickable { onSelect() }
             .padding(10.dp),
     ) {
@@ -684,7 +831,9 @@ private fun buildAccountSubtitle(acc: AccountRecord): String {
     } else if (acc.botState == "working") {
         parts.add("Sedang membalas…")
     }
-    acc.quota?.remainingPercent?.let { parts.add("Sisa $it%") }
+    acc.quota?.remainingPercent?.let { sisa ->
+        parts.add("Sisa $sisa%" + (acc.quota.resetText?.let { " · " + it } ?: ""))
+    }
     if (acc.proxyEnabled && !acc.proxyUrl.isNullOrBlank()) {
         parts.add("Proxy nyala")
     }

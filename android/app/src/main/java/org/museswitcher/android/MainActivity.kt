@@ -43,6 +43,7 @@ import org.museswitcher.android.data.ProxySpec
 import org.museswitcher.android.data.ProxyTester
 import org.museswitcher.android.data.ReleaseUpdateInfo
 import org.museswitcher.android.data.WireGuardParser
+import org.museswitcher.android.data.WarpManager
 import org.museswitcher.android.data.WireGuardVault
 import org.museswitcher.android.data.WebDavConfig
 import org.museswitcher.android.data.WebDavSync
@@ -110,6 +111,74 @@ class MainActivity : ComponentActivity() {
         pendingWireGuardAccountId = null
         if (uri != null && accountId != null) {
             importWireGuardFromUri(accountId, uri)
+        }
+    }
+
+    private var pendingWarpOn = false
+    private val warpPermissionLauncher = registerForActivityResult(
+        ActivityResultContracts.StartActivityForResult()
+    ) { res ->
+        if (pendingWarpOn) {
+            pendingWarpOn = false
+            if (res.resultCode == RESULT_OK) {
+                nyalakanWarp()
+            } else {
+                updateSettings(
+                    appState.settings.copy(
+                        warpEnabled = false,
+                        warpStatus = "gagal: izin VPN Android tidak diberikan",
+                    )
+                )
+                showMessage("Izin VPN tidak diberikan, WARP tetap mati")
+            }
+        }
+    }
+
+    private fun toggleWarp(nyala: Boolean) {
+        if (!nyala) {
+            WarpManager.matikan(this)
+            updateSettings(
+                appState.settings.copy(warpEnabled = false, warpStatus = "WARP mati")
+            )
+            showMessage("WARP mati")
+            return
+        }
+        val intentIzin = WarpManager.prepareIntent(this)
+        if (intentIzin != null) {
+            pendingWarpOn = true
+            updateSettings(
+                appState.settings.copy(warpStatus = "menunggu izin VPN Android…")
+            )
+            warpPermissionLauncher.launch(intentIzin)
+        } else {
+            nyalakanWarp()
+        }
+    }
+
+    private fun nyalakanWarp() {
+        updateSettings(appState.settings.copy(warpStatus = "menyalakan WARP…"))
+        lifecycleScope.launch {
+            try {
+                val (terenkripsi, pesan) = withContext(Dispatchers.IO) {
+                    WarpManager.nyalakan(this@MainActivity, appState.settings.warpConfEncrypted)
+                }
+                updateSettings(
+                    appState.settings.copy(
+                        warpEnabled = true,
+                        warpStatus = pesan,
+                        warpConfEncrypted = terenkripsi,
+                    )
+                )
+                showMessage(pesan)
+            } catch (e: Exception) {
+                updateSettings(
+                    appState.settings.copy(
+                        warpEnabled = false,
+                        warpStatus = "gagal: ${e.message}",
+                    )
+                )
+                showMessage("WARP gagal: ${e.message}")
+            }
         }
     }
 
@@ -183,6 +252,18 @@ class MainActivity : ComponentActivity() {
                             proxyStatus = status,
                             proxyStatusAtMs = System.currentTimeMillis(),
                         )
+                    }
+                }
+            },
+            onUsageStatus = { accId, state, reason ->
+                val current = appState.accounts.firstOrNull { it.id == accId }
+                val teks = if (reason.isBlank()) state else "$state: $reason"
+                val sekarang = System.currentTimeMillis()
+                if (current != null &&
+                    (teks != current.usageStatus || sekarang - current.usageStatusAtMs > 60000)
+                ) {
+                    mutateAccount(accId) {
+                        it.copy(usageStatus = teks, usageStatusAtMs = sekarang)
                     }
                 }
             },
@@ -277,6 +358,31 @@ class MainActivity : ComponentActivity() {
                                 showMessage("Buka dulu akunnya, lalu coba lagi")
                             }
                         },
+                        usageStatusText = run {
+                            val aktif = appState.accounts.firstOrNull {
+                                it.id == appState.activeAccountId
+                            } ?: appState.accounts.firstOrNull()
+                            when {
+                                aktif == null -> "Belum ada akun."
+                                aktif.quota?.remainingPercent != null ->
+                                    "Usage mingguan ${aktif.alias}: sisa " +
+                                        "${aktif.quota.remainingPercent}%" +
+                                        (aktif.quota.resetText?.let { ", " + it.lowercase() } ?: "") +
+                                        (aktif.usageStatus?.let { " ($it)" } ?: "")
+                                aktif.usageStatus != null ->
+                                    "Akun ${aktif.alias}: ${aktif.usageStatus}"
+                                else -> "Akun ${aktif.alias}: usage mingguan belum pernah " +
+                                    "berhasil diambil. Buka halaman Muse akun ini, " +
+                                    "lalu tap Ambil ulang usage."
+                            }
+                        },
+                        onAmbilUsage = {
+                            if (webViewPool.ambilUsagePaksa()) {
+                                showMessage("Mengambil ulang usage akun aktif…")
+                            } else {
+                                showMessage("Buka dulu akunnya, lalu coba lagi")
+                            }
+                        },
                         onCheckUpdate = { runCheckUpdate() },
                         onOpenUrl = { url -> openExternalTrustedUrl(url) },
                     )
@@ -312,7 +418,15 @@ class MainActivity : ComponentActivity() {
                             pendingDeleteAccount = acc
                         },
                         onReload = { webViewPool.reloadActive() },
-                        onGoHome = { webViewPool.goHomeActive() },
+                        warpEnabled = appState.settings.warpEnabled && WarpManager.isUp(),
+                        warpStatus = appState.settings.warpStatus,
+                        onToggleWarp = { nyala -> toggleWarp(nyala) },
+                        darkMode = appState.settings.darkMode,
+                        onToggleTheme = { gelap ->
+                            updateSettings(
+                                appState.settings.copy(darkMode = if (gelap) "dark" else "light")
+                            )
+                        },
                         onOpenSettings = {
                             showSettings = true
                             scope.launch { drawerState.close() }

@@ -53,6 +53,9 @@ data class AccountRecord(
     /** Status ambil foto profil terakhir: berhasil/gagal/mencoba + sebab. */
     val avatarStatus: String? = null,
     val avatarStatusAtMs: Long = 0,
+    /** Status ambil usage mingguan terakhir: berhasil/gagal/mencoba + sebab. */
+    val usageStatus: String? = null,
+    val usageStatusAtMs: Long = 0,
     val createdAtMs: Long = System.currentTimeMillis(),
     val authState: String = "unknown", // "ok" | "logged_out" | "unknown"
     val botState: String = "idle", // "idle" | "working" | "needs_auth"
@@ -152,7 +155,12 @@ data class AppSettings(
     val autoApproveAllTools: Boolean = false,
     val maxWarmWebViews: Int = 4,
     val desktopUserAgent: Boolean = false,
-    val darkMode: String = "system", // "system" | "light" | "dark"
+    val darkMode: String = "dark", // "system" | "light" | "dark" (default gelap, indo.5)
+    /** Mode WARP 1.1.1.1 di dalam aplikasi (indo.5). */
+    val warpEnabled: Boolean = false,
+    val warpStatus: String? = null,
+    /** Config WARP hasil registrasi anonim, terenkripsi KeyStore. */
+    val warpConfEncrypted: String? = null,
     val webDav: WebDavConfig = WebDavConfig(),
 )
 

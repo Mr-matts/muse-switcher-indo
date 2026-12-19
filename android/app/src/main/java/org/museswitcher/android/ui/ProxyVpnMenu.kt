@@ -55,6 +55,9 @@ fun ProxyVpnMenuDialog(
     onPickWireGuardFile: (AccountRecord) -> Unit,
     onDeleteWireGuard: (AccountRecord) -> Unit,
     onOpenWireGuardApp: () -> Unit,
+    warpEnabled: Boolean = false,
+    warpStatus: String? = null,
+    onToggleWarp: (Boolean) -> Unit = {},
 ) {
     var selectedId by remember {
         mutableStateOf(activeAccountId ?: accounts.firstOrNull()?.id)
@@ -101,6 +104,41 @@ fun ProxyVpnMenuDialog(
                     )
                     return@Column
                 }
+
+                Text(
+                    text = "Mode WARP 1.1.1.1",
+                    style = MaterialTheme.typography.titleSmall,
+                    fontWeight = FontWeight.SemiBold,
+                )
+                Spacer(Modifier.height(4.dp))
+                Text(
+                    text = "VPN Cloudflare WARP gratis tanpa daftar akun: kunci dibuat " +
+                        "di HP ini, perangkat didaftarkan anonim. Izin VPN Android " +
+                        "diminta sekali. Ingat: Android hanya mengizinkan satu VPN " +
+                        "aktif, jadi semua akun keluar lewat IP WARP yang sama.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+                Spacer(Modifier.height(6.dp))
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                ) {
+                    Text(if (warpEnabled) "WARP nyala" else "WARP mati")
+                    Switch(checked = warpEnabled, onCheckedChange = onToggleWarp)
+                }
+                warpStatus?.let { status ->
+                    Spacer(Modifier.height(4.dp))
+                    Text(
+                        text = "Status: $status",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+                Spacer(Modifier.height(14.dp))
+                HorizontalDivider()
+                Spacer(Modifier.height(12.dp))
 
                 Text(
                     text = "Akun",
