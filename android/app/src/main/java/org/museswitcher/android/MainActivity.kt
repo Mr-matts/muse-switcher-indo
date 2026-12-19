@@ -457,6 +457,7 @@ class MainActivity : ComponentActivity() {
                         warpEnabled = appState.settings.warpEnabled && WarpManager.isUp(),
                         warpStatus = appState.settings.warpStatus,
                         onToggleWarp = { nyala -> toggleWarp(nyala) },
+                        cloneLabel = appState.settings.cloneLabel ?: BuildConfig.CLONE_LABEL,
                         darkMode = appState.settings.darkMode,
                         onToggleTheme = { gelap ->
                             updateSettings(

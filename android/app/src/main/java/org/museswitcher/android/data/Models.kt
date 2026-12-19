@@ -161,6 +161,9 @@ data class AppSettings(
     val maxWarmWebViews: Int = 4,
     val desktopUserAgent: Boolean = false,
     val darkMode: String = "dark", // "system" | "light" | "dark" (default gelap, indo.5)
+    /** Label pembeda clone di heading sidebar (indo.8), mis. "Affiliate".
+     *  null = pakai label bawaan build per clone (1/2/3). */
+    val cloneLabel: String? = null,
     /** Mode WARP 1.1.1.1 di dalam aplikasi (indo.5). */
     val warpEnabled: Boolean = false,
     val warpStatus: String? = null,

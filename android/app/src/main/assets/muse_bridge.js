@@ -23,7 +23,8 @@
   let lastIdentityStatusKey = "";
   let authCheckLastAt = 0;
   const installedNames = new Set();
-  const installedDiag = { api: 0, settings: 0, action: 0, flight: 0, dom: 0, actions: [] };
+  const installedDiag = { api: 0, settings: 0, action: 0, flight: 0, dom: 0,
+    rute: 0, actions: [], preload: "?", ruteStatus: "", catatan: "" };
   let installedSource = "api";
   let lastInstalledKey = "";
 
@@ -143,6 +144,61 @@
     "channel", "webhooks", "recipients", "senders", "emails", "from", "to", "cc", "bcc",
   ]);
 
+  // Ekstraktor daftar repo/skill terpasang (indo.8). inspectNode
+  // umum melewati kunci plugins/tools/connectors/apps/mcp
+  // (SKIP_KEYS, buat keamanan email) sehingga daftar yang bersarang
+  // di kunci itu tidak pernah terbaca — salah satu akar Repo kosong
+  // di indo.7. Walker khusus ini menelusuri semua kunci kecuali
+  // isi chat, dan mengambil array/map di bawah kunci berbau
+  // skill/plugin/repo/tool/connector/app/extension.
+  const INSTALLED_KEY_RE = /skill|plugin|repo|extension|connector|tool|app/i;
+  const INSTALLED_SKIP_RE = /^(messages?|conversations?|turns|history|content|contents|prompt|prompts|choices|parts|examples|suggestions|tool_calls|toolCalls|delta|deltas|recipients|senders|emails|from|to|cc|bcc)$/i;
+  function tambahInstalled(nama, ket) {
+    if (typeof nama !== "string") return;
+    const n = nama.trim();
+    if (n.length < 2 || n.length > 80) return;
+    const k = typeof ket === "string" && ket.trim()
+      ? " — " + ket.trim().slice(0, 80) : "";
+    if (!installedNames.has(n + k)) {
+      installedNames.add(n + k);
+      installedDiag[installedSource] =
+        (installedDiag[installedSource] || 0) + 1;
+    }
+  }
+  function extractInstalled(node, depth, seen) {
+    if (!node || typeof node !== "object" || depth > 12) return;
+    seen = seen || new Set();
+    if (seen.has(node)) return;
+    seen.add(node);
+    if (Array.isArray(node)) {
+      for (let i = 0; i < node.length && i < 200; i++) {
+        extractInstalled(node[i], depth + 1, seen);
+      }
+      return;
+    }
+    for (const lk of Object.keys(node)) {
+      if (INSTALLED_SKIP_RE.test(lk)) continue;
+      const v = node[lk];
+      if (INSTALLED_KEY_RE.test(lk) &&
+          !/count|total|enabled|disabled|settings|config|url|icon/i.test(lk)) {
+        const items = Array.isArray(v) ? v
+          : (v && typeof v === "object" ? Object.values(v) : null);
+        if (items) {
+          for (const item of items.slice(0, 100)) {
+            if (typeof item === "string") { tambahInstalled(item, ""); continue; }
+            if (!item || typeof item !== "object") continue;
+            tambahInstalled(
+              item.name || item.title || item.label || item.displayName ||
+              item.display_name || item.slug || item.command || item.repo ||
+              item.repository || item.id,
+              item.description || item.desc || item.subtitle);
+          }
+        }
+      }
+      if (v && typeof v === "object") extractInstalled(v, depth + 1, seen);
+    }
+  }
+
   function inspectNode(node, depth) {
     if (!node || typeof node !== "object" || depth > 10) return;
     if (Array.isArray(node)) {
@@ -179,10 +235,18 @@
       }
       // Bonus = topup di objek subscription (desktop upstream
       // mapMuseSub, MuseScripts.swift): field aslinya topupRowLabel,
-      // topupRowValueLabel (label teks, mis. persen terpakai),
-      // topupBalance, topupTotal. indo.6 cuma baca balance/total
-      // angka — akun yang bonusnya cuma tampil sebagai label teks
-      // jadi "bonus belum kebaca" terus (laporan HP 2026-12-20).
+      // topupRowValueLabel (label teks), topupBalance, topupTotal.
+      // indo.6 cuma baca balance/total angka — akun yang bonusnya
+      // cuma tampil sebagai label teks jadi "bonus belum kebaca"
+      // terus (laporan HP 2026-12-20).
+      // SEMANTIK LABEL (bukti screenshot HP indo.7 2026-12-20):
+      // persen di topupRowValueLabel adalah persen SISA bonus,
+      // BUKAN terpakai. Desktop mapMuseSub memperlakukannya
+      // sebagai extraUsedPercent — itu kebalik: Zeta label 94%
+      // tampil "Sisa 6%" bar merah penuh padahal bonus belum
+      // kepake, Gamma label 100% tampil "Sisa 0%". Jadi default
+      // persen label = sisa; hanya dibalik bila labelnya sendiri
+      // eksplisit bilang terpakai/used.
       const topupLabelVal = [s.topupRowValueLabel, s.topup_row_value_label,
         node.topupRowValueLabel, node.topup_row_value_label]
         .find((v) => typeof v === "string" && v.trim());
@@ -193,17 +257,22 @@
       if (topupLabelVal) {
         const mp = topupLabelVal.match(/(\d{1,3})\s*%/);
         const frac = topupLabelVal.match(/([\d.,]+)\s*\/\s*([\d.,]+)/);
+        // Default persen/pecahan label = SISA (bukti HP indo.7).
+        // Balik hanya bila label eksplisit menyebut terpakai dan
+        // tidak menyebut sisa.
+        const labelTerpakai =
+          /terpakai|digunakan|kepake|used|已使用|使用/i.test(topupLabelVal) &&
+          !/sisa|remaining|left|剩余/i.test(topupLabelVal);
         if (mp) {
           const pct = parseInt(mp[1], 10);
           extra.extraRemainingPercent = clampPct(
-            /sisa|remaining|left|剩余/i.test(topupLabelVal) ? pct : 100 - pct);
+            labelTerpakai ? 100 - pct : pct);
         } else if (frac) {
           const a = parseFloat(frac[1].replace(",", "."));
           const b = parseFloat(frac[2].replace(",", "."));
           if (b > 0 && Number.isFinite(a)) {
             extra.extraRemainingPercent = clampPct(
-              /sisa|remaining|left|剩余/i.test(topupLabelVal)
-                ? (a / b) * 100 : 100 - (a / b) * 100);
+              labelTerpakai ? 100 - (a / b) * 100 : (a / b) * 100);
           }
         }
         if (typeof extra.extraRemainingPercent === "number") {
@@ -305,28 +374,9 @@
         apiEmail = node[ek].trim().toLowerCase();
       }
     }
-    // Daftar repo/skill/plugin terpasang bila API halaman menyediakannya.
-    // Kunci dicari dinamis (indo.7): array di bawah kunci berbau
-    // skill/plugin/repo/extension, bukan daftar nama tebakan saja.
-    for (const lk of Object.keys(node)) {
-      if (!/skill|plugin|repo|extension/i.test(lk)) continue;
-      if (/count|total|enabled|disabled|settings|config/i.test(lk)) continue;
-      const arr = node[lk];
-      if (!Array.isArray(arr)) continue;
-      for (const item of arr.slice(0, 100)) {
-        if (!item || typeof item !== "object") continue;
-        const nama = item.name || item.title || item.slug || item.repo || item.repository;
-        if (typeof nama === "string" && nama.trim().length >= 2 && nama.trim().length <= 80) {
-          const ket = typeof item.description === "string" && item.description.trim()
-            ? " — " + item.description.trim().slice(0, 80) : "";
-          if (!installedNames.has(nama.trim() + ket)) {
-            installedNames.add(nama.trim() + ket);
-            installedDiag[installedSource] =
-              (installedDiag[installedSource] || 0) + 1;
-          }
-        }
-      }
-    }
+    // Daftar repo/skill terpasang: walker khusus (indo.8), lihat
+    // extractInstalled — tidak ke-skip SKIP_KEYS.
+    if (depth === 0) extractInstalled(node, 0);
     if (installedNames.size && typeof kirimInstalled === "function") {
       kirimInstalled();
     }
@@ -460,7 +510,11 @@
       }
       const tp = window.__museTp;
       if (!tp) throw new Error("runtime tidak menjawab");
-      if (!window.__museSubModId && !window.__musePreloadModId && !usageScriptsScanned) {
+      // indo.8: scan script jalan bila SALAH SATU id belum ketemu.
+      // Syarat lama (dua-duanya kosong) membuat id modul preload
+      // tidak pernah dicari bila modul subscription sudah ketemu
+      // dari chunk — sumber settings Repo mati diam-diam.
+      if ((!window.__museSubModId || !window.__musePreloadModId) && !usageScriptsScanned) {
         usageScriptsScanned = true;
         for (const sc of Array.from(document.querySelectorAll('script[src*="/_next/static/"]'))) {
           if (!sc.src) continue;
@@ -993,8 +1047,12 @@
   function diagInstalledText() {
     const d = installedDiag;
     return "diag: api " + d.api + ", settings " + d.settings +
-      ", action " + d.action + ", flight " + d.flight + ", dom " + d.dom +
-      (d.actions.length ? "; action ketemu: " + d.actions.slice(0, 6).join(", ") : "; action skill/plugin tidak ketemu");
+      ", rute " + d.rute + ", action " + d.action + ", flight " +
+      d.flight + ", dom " + d.dom +
+      "; preload: " + d.preload +
+      (d.ruteStatus ? "; rute: " + d.ruteStatus : "") +
+      (d.actions.length ? "; action ketemu: " + d.actions.slice(0, 6).join(", ") : "; action skill/plugin tidak ketemu") +
+      (d.catatan ? "; " + d.catatan : "");
   }
   // Sumber nyata indo.7: desktop upstream TIDAK punya fitur daftar
   // skill (dicek MuseScripts.swift + group-engine: tidak ada), jadi
@@ -1010,56 +1068,127 @@
   let installedActiveInflight = false;
   async function fetchInstalledActive() {
     if (installedActiveInflight) return;
-    if (Date.now() - installedActiveAt < 120000) return;
+    // Kosong = coba lagi 30 detik lagi; sudah dapat = 2 menit.
+    const jeda = installedNames.size ? 120000 : 30000;
+    if (Date.now() - installedActiveAt < jeda) return;
     if (/\/login|\/auth|auth\.meta\.com/i.test(location.href)) return;
     const tpGlobal = globalThis.TURBOPACK;
-    if (!tpGlobal || Array.isArray(tpGlobal) || typeof tpGlobal.push !== "function") return;
+    if (!tpGlobal || Array.isArray(tpGlobal) || typeof tpGlobal.push !== "function") {
+      installedDiag.catatan = "runtime TURBOPACK belum siap";
+      return;
+    }
     installedActiveInflight = true;
     installedActiveAt = Date.now();
+    const reAct = /createServerReference\)\("([0-9a-f]{32,64})"[^)]*"((?:fetch|get|list|load)[A-Za-z0-9_]*(?:Skill|Plugin|Repo|Extension|Connector|Tool|App)[A-Za-z0-9_]*Action)"/g;
+    const kumpulAction = (txt) => {
+      let m;
+      reAct.lastIndex = 0;
+      while ((m = reAct.exec(txt)) !== null) {
+        if (!window.__museSkillActions.some((a) => a.id === m[1])) {
+          window.__museSkillActions.push({ id: m[1], name: m[2] });
+        }
+      }
+      const mPre = txt.match(/\.A\((\d+)\)\.then\(\(\{preloadHatchSettingsData\b/);
+      if (mPre && !window.__musePreloadModId) {
+        window.__musePreloadModId = parseInt(mPre[1], 10);
+      }
+    };
     try {
       if (!window.__museTp) {
         tpGlobal.push(["__muse_init__", 999999991, (ctx) => { window.__museTp = ctx; }]);
         tpGlobal.push(["__muse_run__", { otherChunks: [], runtimeModuleIds: [999999991] }]);
       }
       const tp = window.__museTp;
-      if (!tp) return;
-      // (1) Data settings akun
+      if (!tp) { installedDiag.catatan = "runtime tidak menjawab"; return; }
+      if (!window.__museSkillActions) window.__museSkillActions = [];
+
+      // (1) Chunk rute saat ini: cari action skill + id modul preload.
+      if (!window.__museSkillChunkScanned) {
+        window.__museSkillChunkScanned = true;
+        for (const sc of Array.from(
+            document.querySelectorAll('script[src*="/_next/static/"]')).slice(0, 40)) {
+          if (!sc.src) continue;
+          try {
+            kumpulAction(await fetch(sc.src, { cache: "force-cache" })
+              .then((r) => r.text()));
+          } catch (_) {}
+        }
+      }
+
+      // (2) Data settings akun via preloadHatchSettingsData (jalur
+      // desktop, MuseScripts.swift __museRefreshIdentity).
+      installedDiag.preload = window.__musePreloadModId
+        ? "modul " + window.__musePreloadModId : "modul tidak ketemu";
       if (window.__musePreloadModId && typeof tp.A === "function") {
         try {
           const preMod = await tp.A(window.__musePreloadModId).catch(() => null);
           if (preMod && typeof preMod.preloadHatchSettingsData === "function") {
             const preRes = await Promise.resolve(
-              preMod.preloadHatchSettingsData()).catch(() => null);
-            if (preRes) {
+              preMod.preloadHatchSettingsData()).catch((e) => {
+                installedDiag.preload = "error: " +
+                  String((e && e.message) || e).slice(0, 60);
+                return null;
+              });
+            if (preRes && typeof preRes === "object") {
+              installedDiag.preload = "ok, kunci: " +
+                Object.keys(preRes).slice(0, 8).join(",");
               installedSource = "settings";
+              extractInstalled(preRes, 0);
               inspectNode(preRes, 0);
               installedSource = "api";
+            } else if (preRes != null) {
+              installedDiag.preload = "balik " + typeof preRes;
+            } else if (!installedDiag.preload.startsWith("error")) {
+              installedDiag.preload = "balik kosong (cuma pemanasan cache)";
             }
+          } else {
+            installedDiag.preload = "fungsi tidak ada di modul";
           }
         } catch (_) {}
       }
-      // (2) Server action skill/plugin/repo dari chunk halaman
-      if (!window.__museSkillActions) {
-        window.__museSkillActions = [];
-        const reAct = /createServerReference\)\("([0-9a-f]{32,64})"[^)]*"((?:fetch|get|list|load)[A-Za-z0-9_]*(?:Skill|Plugin|Repo|Extension|Connector|Tool)[A-Za-z0-9_]*Action)"/g;
-        for (const sc of Array.from(
-            document.querySelectorAll('script[src*="/_next/static/"]')).slice(0, 40)) {
-          if (!sc.src) continue;
+
+      // (3) Rute /tools, /apps, /settings (rute dikenal desktop
+      // upstream): daftar skill/plugin kemungkinan hanya dimuat di
+      // chunk rute itu, bukan di halaman chat. Ambil flight RSC +
+      // HTML-nya, inspect, dan kumpulkan action dari chunk-nya.
+      if (!installedNames.size && !window.__museSkillRouteScanned) {
+        window.__museSkillRouteScanned = true;
+        const statusRute = [];
+        for (const rute of ["/tools", "/apps", "/settings"]) {
           try {
-            const txt = await fetch(sc.src, { cache: "force-cache" })
-              .then((r) => r.text());
-            let m;
-            while ((m = reAct.exec(txt)) !== null) {
-              if (!window.__museSkillActions.some((a) => a.id === m[1])) {
-                window.__museSkillActions.push({ id: m[1], name: m[2] });
+            const r = await fetch(rute, {
+              credentials: "include", cache: "no-store",
+              headers: { RSC: "1", "Next-Router-Prefetch": "1" },
+            });
+            const txt = await r.text();
+            statusRute.push(rute + " " + r.status + "/" + txt.length);
+            if (r.ok && txt.length > 40) {
+              installedSource = "rute";
+              inspectText(txt.slice(0, 400000));
+              installedSource = "api";
+              const chunkUrls = Array.from(new Set(
+                (txt.match(/\/_next\/static\/[^\s"'\\]+\.js/g) || [])
+                  .slice(0, 30)));
+              for (const cu of chunkUrls) {
+                try {
+                  kumpulAction(await fetch(cu, { cache: "force-cache" })
+                    .then((x) => x.text()));
+                } catch (_) {}
               }
             }
-          } catch (_) {}
+          } catch (e) {
+            statusRute.push(rute + " gagal");
+          }
+          if (installedNames.size) break;
         }
-        installedDiag.actions = window.__museSkillActions.map((a) => a.name);
+        installedDiag.ruteStatus = statusRute.join(", ");
       }
-      if (window.__museSkillActions.length && tp.c &&
-          typeof tp.c.values === "function") {
+      installedDiag.actions = window.__museSkillActions.map((a) => a.name);
+
+      // (4) Panggil server action skill/plugin yang ketemu, pola
+      // callServer yang sama dengan fetchSubscriptionAction.
+      if (!installedNames.size && window.__museSkillActions.length &&
+          tp.c && typeof tp.c.values === "function") {
         let callServerFn = null;
         for (const m of tp.c.values()) {
           if (m && m.exports && typeof m.exports.callServer === "function") {
@@ -1069,23 +1198,24 @@
         }
         if (callServerFn) {
           for (const act of window.__museSkillActions.slice(0, 8)) {
-            try {
-              const res = await callServerFn(act.id, []);
-              installedSource = "action";
-              inspectNode(res, 0);
-              installedSource = "api";
-            } catch (_) {
+            for (const args of [[], [{}]]) {
               try {
-                const res2 = await callServerFn(act.id, [{}]);
+                const res = await callServerFn(act.id, args);
                 installedSource = "action";
-                inspectNode(res2, 0);
+                if (res && typeof res === "object") extractInstalled(res, 0);
+                inspectNode(res, 0);
                 installedSource = "api";
+                break;
               } catch (_) {}
             }
+            if (installedNames.size) break;
           }
+        } else {
+          installedDiag.catatan = "callServer tidak ketemu di runtime";
         }
       }
-      // (3) Flight data inline
+
+      // (5) Flight data inline halaman saat ini.
       try {
         installedSource = "flight";
         document.querySelectorAll("script:not([src])").forEach((sc) => {
@@ -1095,12 +1225,15 @@
         });
         installedSource = "api";
       } catch (_) {}
+
       if (!kirimInstalled()) {
         reportInstalledStatus("gagal",
-          "belum kebaca dari settings/action/flight/DOM halaman akun ini — " +
+          "belum kebaca dari settings/rute/action/flight/DOM — " +
           diagInstalledText());
       }
-    } catch (_) {
+    } catch (e) {
+      installedDiag.catatan = "error: " +
+        String((e && e.message) || e).slice(0, 80);
     } finally {
       installedActiveInflight = false;
     }

@@ -98,6 +98,7 @@ fun MainScreen(
     onOpenSettings: () -> Unit,
     darkMode: String = "dark",
     onToggleTheme: (Boolean) -> Unit = {},
+    cloneLabel: String = "",
     onQuickImportBackup: () -> Unit,
     installedFromBackup: List<String> = emptyList(),
     onSendRepoCommand: (List<AccountRecord>, String) -> Unit = { _, _ -> },
@@ -181,9 +182,12 @@ fun MainScreen(
                             Spacer(Modifier.width(10.dp))
                             Column {
                                 Text(
-                                    text = "Muse Switcher",
+                                    text = if (cloneLabel.isNotBlank())
+                                        "Muse Switcher · $cloneLabel" else "Muse Switcher",
                                     style = MaterialTheme.typography.titleMedium,
                                     fontWeight = FontWeight.Bold,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
                                 )
                                 Text(
                                     text = "${accounts.size} akun wadah terpisah",
@@ -244,41 +248,54 @@ fun MainScreen(
                         "light" -> false
                         else -> isSystemInDarkTheme()
                     }
+                    // Segmented switch tema (indo.8): kiri Dark, kanan
+                    // Light, yang aktif terisi aksen — bukan toggle.
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
                             .shadow(3.dp, RoundedCornerShape(12.dp))
                             .clip(RoundedCornerShape(12.dp))
-                            .background(
-                                Brush.horizontalGradient(
-                                    listOf(
-                                        MaterialTheme.colorScheme.surfaceContainerHigh,
-                                        MaterialTheme.colorScheme.surface,
-                                    )
-                                )
-                            )
+                            .background(MaterialTheme.colorScheme.surfaceContainerHigh)
                             .border(
                                 1.dp,
                                 MaterialTheme.colorScheme.outline.copy(alpha = 0.7f),
                                 RoundedCornerShape(12.dp),
                             )
-                            .padding(horizontal = 12.dp, vertical = 4.dp),
+                            .padding(4.dp),
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
-                        Icon(
-                            if (gelapAktif) Icons.Default.DarkMode else Icons.Default.LightMode,
-                            contentDescription = null,
-                            modifier = Modifier.size(18.dp),
-                            tint = MaterialTheme.colorScheme.primary,
-                        )
-                        Spacer(Modifier.width(8.dp))
-                        Text(
-                            if (gelapAktif) "Tema Gelap" else "Tema Terang",
-                            modifier = Modifier.weight(1f),
-                            style = MaterialTheme.typography.bodyMedium,
-                            fontWeight = FontWeight.Medium,
-                        )
-                        Switch(checked = gelapAktif, onCheckedChange = onToggleTheme)
+                        listOf(true to "Dark", false to "Light").forEach { (gelap, label) ->
+                            val aktif = gelapAktif == gelap
+                            Row(
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .clip(RoundedCornerShape(9.dp))
+                                    .background(
+                                        if (aktif) MaterialTheme.colorScheme.primary
+                                        else Color.Transparent
+                                    )
+                                    .clickable { onToggleTheme(gelap) }
+                                    .padding(vertical = 8.dp),
+                                horizontalArrangement = Arrangement.Center,
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Icon(
+                                    if (gelap) Icons.Default.DarkMode else Icons.Default.LightMode,
+                                    contentDescription = null,
+                                    modifier = Modifier.size(16.dp),
+                                    tint = if (aktif) MaterialTheme.colorScheme.onPrimary
+                                    else MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                                Spacer(Modifier.width(6.dp))
+                                Text(
+                                    label,
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    fontWeight = if (aktif) FontWeight.Bold else FontWeight.Medium,
+                                    color = if (aktif) MaterialTheme.colorScheme.onPrimary
+                                    else MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                            }
+                        }
                     }
                     Spacer(Modifier.height(8.dp))
                     OutlinedButton(

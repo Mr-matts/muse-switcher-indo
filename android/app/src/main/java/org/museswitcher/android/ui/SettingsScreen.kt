@@ -94,6 +94,9 @@ fun SettingsScreen(
     var davPass by remember(settings.webDav.password) { mutableStateOf(settings.webDav.password) }
     var davFile by remember(settings.webDav.filename) { mutableStateOf(settings.webDav.filename) }
     var syncPassphrase by remember { mutableStateOf("") }
+    var labelClone by remember(settings.cloneLabel) {
+        mutableStateOf(settings.cloneLabel ?: BuildConfig.CLONE_LABEL)
+    }
 
     fun currentDav() = WebDavConfig(
         url = davUrl.trim(),
@@ -332,6 +335,31 @@ fun SettingsScreen(
                 title = "Tampilan & mesin browser",
                 subtitle = "Atur tema, jumlah jendela siaga, dan mode halaman",
             ) {
+                Text("Label pembeda clone ini", style = MaterialTheme.typography.labelLarge, fontWeight = FontWeight.Medium)
+                Spacer(Modifier.height(4.dp))
+                Text(
+                    "Tampil di heading sidebar: Muse Switcher · label. Contoh: Affiliate, YouTube.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+                Spacer(Modifier.height(8.dp))
+                Row(
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    OutlinedTextField(
+                        value = labelClone,
+                        onValueChange = { labelClone = it.take(24) },
+                        singleLine = true,
+                        placeholder = { Text("Affiliate") },
+                        modifier = Modifier.weight(1f),
+                    )
+                    Button(onClick = {
+                        onUpdateSettings(settings.copy(cloneLabel = labelClone.trim()))
+                    }) { Text("Simpan") }
+                }
+
+                Spacer(Modifier.height(16.dp))
                 Text("Mode tema", style = MaterialTheme.typography.labelLarge, fontWeight = FontWeight.Medium)
                 Spacer(Modifier.height(8.dp))
                 PillSelectorRow(

@@ -11,6 +11,7 @@ val appVersionName: String = providers.gradleProperty("appVersionName").orElse("
 val appVersionCode: Int = providers.gradleProperty("appVersionCode").map { it.toInt() }.orElse(1).get()
 val appApplicationId: String = providers.gradleProperty("appApplicationId").orElse("org.museswitcher.android").get()
 val appLabel: String = providers.gradleProperty("appLabel").orElse("Muse Switcher").get()
+val appCloneLabel: String = providers.gradleProperty("appCloneLabel").orElse("").get()
 
 android {
     namespace = "org.museswitcher.android"
@@ -19,6 +20,7 @@ android {
     defaultConfig {
         applicationId = appApplicationId
         resValue("string", "app_name", appLabel)
+        buildConfigField("String", "CLONE_LABEL", "\"$appCloneLabel\"")
         minSdk = 26
         targetSdk = 35
         versionCode = appVersionCode
