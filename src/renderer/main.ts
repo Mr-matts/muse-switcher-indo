@@ -1,0 +1,7916 @@
+import qrcode from "qrcode-generator";
+import {
+  COMMON_TIMEZONE_PRESETS,
+  LOCAL_PROXY_PRESETS,
+  normalizeProxyInput,
+} from "../shared/account-network";
+import {
+  GROUP_SCENARIO_TEMPLATES,
+  applyGroupTemplateToMembers,
+  type GroupScenarioTemplate,
+} from "../shared/group-templates";
+import {
+  filterValidMembers,
+  isSharePreviewCommitValid,
+  mergeCompressedAttachment,
+  promoteOrderedMember,
+  toggleOrderedMember,
+} from "../shared/group-ui-helpers";
+import { formatRemainingExpiry } from "../shared/quota";
+import {
+  createDefaultRelayVaultConfig,
+  getAccountRemainingPercent,
+} from "../shared/relay-vault";
+import { BUILTIN_SKILL_PRESETS, SAMPLE_CUSTOM_PLUGIN_MANIFEST } from "../shared/skills-plugins";
+import {
+  aggregateUsageLedger,
+  formatCompactTokens,
+  usageSummaryToCsv,
+  type UsageRange,
+} from "../shared/usage";
+import type {
+  AppSection,
+  DownloadItemRecord,
+  ExternalAgentKind,
+  GroupChatAttachment,
+  GroupChatRecord,
+  GroupQuoteRef,
+  GroupSharedSkill,
+  GroupWorkflowMode,
+  LanguageMode,
+  ManagerSnapshot,
+  MemberKey,
+  MemberKind,
+  MuseAccountRecord,
+  MuseCodeAuthMode,
+  MuseCodePresetKind,
+  MuseCodeProviderRecord,
+  MuseCodeTestResult,
+  RelayVaultConfig,
+  RelayVaultPeerRule,
+  RelayVaultStorageMode,
+  ScheduledTaskItem,
+  SharedCapabilityItem,
+  SkillScope,
+} from "../shared/types";
+import type { MuseDesktopApi } from "./bridge";
+import { createNativeMuseApi } from "./bridge";
+import {
+  buildAuditCapabilitiesPrompt,
+  buildBatchImportCapabilitiesPrompt,
+  parseCapabilitiesReply,
+  wrapGroupMemoryIsolationPrompt,
+} from "./capability-sync";
+import { renderGroupRichMarkdown } from "./group-markdown";
+import {
+  MAX_SHARE_MESSAGES_ALL,
+  renderGroupShareCard,
+  type ShareCardRenderResult,
+} from "./group-share-card";
+import { loadLanguagePref, resolveLang, saveLanguagePref, t } from "./i18n";
+import { applyEnglishDomPass, pickLocalizedReleaseNotes, translateZhToEn } from "./i18n-dom";
+import { BRAND_LOGO_SVG, ICO } from "./icons";
+
+const api: MuseDesktopApi = createNativeMuseApi();
+let snapshot: ManagerSnapshot | null = null;
+let localToast: { text: string; isError: boolean } | null = null;
+let dismissedSnapshotNotice: string | null = null;
+let lastSeenSnapshotNotice: string | null = null;
+let snapshotNoticeTimer: number | null = null;
+let toastTimer: number | null = null;
+
+// Local UI state
+let sidebarCollapsed = false;
+let accountSearch = "";
+let selectedAccountTag = "";
+let skillsTab: "skills" | "plugins" | "sync_hub" = "skills";
+let syncSubTab: "backup" | "relay_vault" = "backup";
+let relayVaultSoulAccountId = "";
+let relayVaultDraft: RelayVaultConfig | null = null;
+let relayVaultDraftDirty = false;
+let relayVaultPeerReaderId = "";
+let relayVaultPeerSourceId = "";
+let relayVaultManualSourceId = "";
+let skillSearch = "";
+let languagePref: LanguageMode = loadLanguagePref();
+const CAP_STORAGE_KEY = "muse_shared_capabilities_v1";
+let sharedCapabilities: SharedCapabilityItem[] = (() => {
+  try {
+    const raw = localStorage.getItem(CAP_STORAGE_KEY);
+    if (raw) {
+      const parsed = JSON.parse(raw);
+      if (Array.isArray(parsed)) return parsed;
+    }
+  } catch {
+    // ignore
+  }
+  return [];
+})();
+let capSourceAccountId = "";
+let capTargetAccountId = "";
+let capPasteOpen = false;
+let capPasteText = "";
+let miniMode = false;
+let splitSecondaryAccountId: string | null = null;
+let splitRatio = 0.5;
+let preSplitSidebarCollapsed: boolean | null = null;
+let splitDualSend = false;
+
+function isSplitViewActive(): boolean {
+  if (miniMode || !snapshot || !splitSecondaryAccountId) return false;
+  if (splitSecondaryAccountId === snapshot.activeAccountId) return false;
+  return snapshot.accounts.some((a) => a.id === splitSecondaryAccountId);
+}
+
+async function openSplitView(preferredSecondaryId?: string): Promise<void> {
+  if (!snapshot) return;
+  if (miniMode) {
+    showToast(bi("请先退出迷你模式再开启分屏", "Exit Mini Mode to use Split View"), false);
+    return;
+  }
+  const activeId = snapshot.activeAccountId;
+  const candidates = snapshot.accounts.filter((a) => a.id !== activeId);
+  if (candidates.length === 0) {
+    showToast(bi("至少需要 2 个账号才能开启分屏对照", "Add at least 2 accounts to use Split View"), false);
+    return;
+  }
+  const targetId =
+    preferredSecondaryId && candidates.some((a) => a.id === preferredSecondaryId)
+      ? preferredSecondaryId
+      : candidates.find((a) => snapshot!.warmAccountIds.includes(a.id))?.id || candidates[0].id;
+
+  const wasActive = isSplitViewActive();
+  splitSecondaryAccountId = targetId;
+  if (!wasActive) {
+    preSplitSidebarCollapsed = sidebarCollapsed;
+    if (!sidebarCollapsed) {
+      sidebarCollapsed = true;
+      await api.setSidebarCollapsed(true);
+    }
+  }
+  if (snapshot.activeSection !== "accounts") {
+    await api.setSection("accounts");
+  }
+  const res = await api.setSplitView(targetId, splitRatio);
+  splitSecondaryAccountId = res.secondaryAccountId || targetId;
+  if (typeof res.ratio === "number" && res.ratio > 0) splitRatio = res.ratio;
+  render();
+}
+
+async function closeSplitView(): Promise<void> {
+  if (!splitSecondaryAccountId) return;
+  splitSecondaryAccountId = null;
+  splitDualSend = false;
+  await api.setSplitView(null);
+  if (preSplitSidebarCollapsed !== null) {
+    const restore = preSplitSidebarCollapsed;
+    preSplitSidebarCollapsed = null;
+    if (sidebarCollapsed !== restore) {
+      sidebarCollapsed = restore;
+      await api.setSidebarCollapsed(restore);
+    }
+  }
+  render();
+}
+
+async function swapSplitAccounts(): Promise<void> {
+  if (!snapshot || !isSplitViewActive() || !splitSecondaryAccountId || !snapshot.activeAccountId) return;
+  const prevActive = snapshot.activeAccountId;
+  const nextActive = splitSecondaryAccountId;
+  splitSecondaryAccountId = prevActive;
+  await api.selectAccount(nextActive);
+  await api.setSplitView(prevActive, splitRatio);
+  render();
+}
+let groupIsolateMemory = (() => {
+  try { return localStorage.getItem("muse_group_isolate_mem_v1") === "1"; } catch { return false; }
+})();
+let dynamicAvatarAccent = (() => {
+  try { return localStorage.getItem("muse_dynamic_accent_v1") === "1"; } catch { return false; }
+})();
+let privacyPin = (() => {
+  try { return localStorage.getItem("muse_privacy_pin_v1") || ""; } catch { return ""; }
+})();
+let appLocked = Boolean(privacyPin);
+let lockError = "";
+let lastAccentAvatarKey = "";
+let lastRenderedShellHtml = "";
+let lastRenderedShellLang = "";
+let lastRenderedGroupFeedHtml = "";
+let lastRenderedGroupShellNoFeed = "";
+let isImeComposing = false;
+let pendingRenderAfterIme = false;
+
+function applyDynamicAvatarAccent(): void {
+  const root = document.documentElement;
+  if (!dynamicAvatarAccent || !snapshot) {
+    if (lastAccentAvatarKey) {
+      root.style.removeProperty("--primary");
+      root.style.removeProperty("--primary-soft");
+      lastAccentAvatarKey = "";
+    }
+    return;
+  }
+  const acc = snapshot.accounts.find((a) => a.id === snapshot?.activeAccountId);
+  const src = acc?.avatarUrl || "";
+  if (!src) {
+    root.style.removeProperty("--primary");
+    root.style.removeProperty("--primary-soft");
+    lastAccentAvatarKey = "";
+    return;
+  }
+  if (src === lastAccentAvatarKey) return;
+  lastAccentAvatarKey = src;
+  const img = new Image();
+  img.crossOrigin = "anonymous";
+  img.onload = () => {
+    try {
+      const c = document.createElement("canvas");
+      c.width = 16;
+      c.height = 16;
+      const ctx = c.getContext("2d");
+      if (!ctx) return;
+      ctx.drawImage(img, 0, 0, 16, 16);
+      const data = ctx.getImageData(0, 0, 16, 16).data;
+      let rSum = 0, gSum = 0, bSum = 0, count = 0;
+      for (let i = 0; i < data.length; i += 4) {
+        if (data[i + 3] < 128) continue;
+        const r = data[i], g = data[i + 1], b = data[i + 2];
+        const max = Math.max(r, g, b), min = Math.min(r, g, b);
+        if (max - min < 22 || max < 40 || min > 225) continue;
+        rSum += r; gSum += g; bSum += b; count += 1;
+      }
+      if (count < 4) return;
+      const r = Math.max(24, Math.min(205, Math.round(rSum / count)));
+      const g = Math.max(24, Math.min(185, Math.round(gSum / count)));
+      const b = Math.max(24, Math.min(215, Math.round(bSum / count)));
+      root.style.setProperty("--primary", `rgb(${r}, ${g}, ${b})`);
+      root.style.setProperty("--primary-soft", `rgba(${r}, ${g}, ${b}, 0.12)`);
+    } catch {
+      // ignore cross-origin canvas taint
+    }
+  };
+  img.src = src;
+}
+
+function bi(zh: string, en: string): string {
+  return resolveLang(languagePref) === "en-US" ? en : zh;
+}
+
+function saveSharedCapabilities(): void {
+  try {
+    localStorage.setItem(CAP_STORAGE_KEY, JSON.stringify(sharedCapabilities));
+  } catch {
+    // ignore
+  }
+}
+
+function mergeSharedCapabilities(incoming: SharedCapabilityItem[]): number {
+  let addedOrUpdated = 0;
+  for (const item of incoming) {
+    const idx = sharedCapabilities.findIndex(
+      (x) => x.kind === item.kind && x.name.toLowerCase() === item.name.toLowerCase()
+    );
+    if (idx >= 0) {
+      const prev = sharedCapabilities[idx];
+      const mergedSynced = Array.from(new Set([...prev.syncedAccountIds, ...item.syncedAccountIds]));
+      sharedCapabilities[idx] = { ...prev, ...item, id: prev.id, syncedAccountIds: mergedSynced };
+    } else {
+      sharedCapabilities.unshift(item);
+    }
+    addedOrUpdated += 1;
+  }
+  saveSharedCapabilities();
+  return addedOrUpdated;
+}
+let selectedGroupTargets: MemberKey[] = [];
+let selectedAutoChannels: MemberKind[] = [];
+const groupDraftByGroup = new Map<string, string>();
+const groupDraftVersionByGroup = new Map<string, number>();
+const groupSendInFlightByGroup = new Set<string>();
+const groupAttachmentsByGroup = new Map<string, GroupChatAttachment[]>();
+const groupAttachmentEpochByGroup = new Map<string, number>();
+const groupCompressingCountByGroup = new Map<string, number>();
+const groupQuoteByGroup = new Map<string, GroupQuoteRef>();
+const groupRoundsByGroup = new Map<string, number>();
+
+function getGroupAttachments(groupId: string): GroupChatAttachment[] {
+  return groupAttachmentsByGroup.get(groupId) || [];
+}
+
+function getGroupAttachmentEpoch(groupId: string): number {
+  return groupAttachmentEpochByGroup.get(groupId) || 0;
+}
+
+function bumpGroupAttachmentEpoch(groupId: string): number {
+  const next = getGroupAttachmentEpoch(groupId) + 1;
+  groupAttachmentEpochByGroup.set(groupId, next);
+  return next;
+}
+
+function isGroupCompressingImages(groupId: string): boolean {
+  return (groupCompressingCountByGroup.get(groupId) || 0) > 0;
+}
+
+function getGroupRounds(groupId: string): number {
+  return groupRoundsByGroup.get(groupId) || 1;
+}
+
+function isDarkThemeActive(): boolean {
+  return document.documentElement.dataset.theme === "dark";
+}
+
+function decodeUtf8Base64(b64: string): string {
+  try {
+    return decodeURIComponent(escape(atob(b64)));
+  } catch {
+    try {
+      return atob(b64);
+    } catch {
+      return "";
+    }
+  }
+}
+
+async function compressImageFileToAttachment(file: File): Promise<GroupChatAttachment | null> {
+  const allowed = ["image/png", "image/jpeg", "image/jpg", "image/webp", "image/gif"];
+  const rawType = (file.type || "").toLowerCase();
+  if (rawType && !allowed.includes(rawType)) {
+    showToast(bi("仅支持 PNG / JPG / WebP / GIF 格式图片", "Only PNG / JPG / WebP / GIF images are supported"), true);
+    return null;
+  }
+  const mime = allowed.includes(rawType) ? rawType : "image/png";
+  const rawDataUrl = await new Promise<string>((resolve) => {
+    const reader = new FileReader();
+    reader.onload = () => resolve(typeof reader.result === "string" ? reader.result : "");
+    reader.onerror = () => resolve("");
+    reader.readAsDataURL(file);
+  });
+  if (!/^data:image\/(?:png|jpeg|jpg|webp|gif);base64,/i.test(rawDataUrl)) {
+    showToast(bi("仅支持 PNG / JPG / WebP / GIF 格式图片", "Only PNG / JPG / WebP / GIF images are supported"), true);
+    return null;
+  }
+
+  // Compress large non-GIF images so store JSON and multimodal API payloads stay fast
+  let finalDataUrl = rawDataUrl;
+  let finalMime = mime;
+  if (mime !== "image/gif" && (file.size > 900_000 || rawDataUrl.length > 1_200_000)) {
+    const compressed = await new Promise<string>((resolve) => {
+      const img = new Image();
+      img.onload = () => {
+        try {
+          const maxDim = 1600;
+          let w = img.naturalWidth || 800;
+          let h = img.naturalHeight || 600;
+          if (w > maxDim || h > maxDim) {
+            const scale = maxDim / Math.max(w, h);
+            w = Math.max(1, Math.round(w * scale));
+            h = Math.max(1, Math.round(h * scale));
+          }
+          const c = document.createElement("canvas");
+          c.width = w;
+          c.height = h;
+          const ctx = c.getContext("2d");
+          if (!ctx) { resolve(""); return; }
+          ctx.drawImage(img, 0, 0, w, h);
+          resolve(c.toDataURL("image/jpeg", 0.85));
+        } catch {
+          resolve("");
+        }
+      };
+      img.onerror = () => resolve("");
+      img.src = rawDataUrl;
+    });
+    if (compressed.startsWith("data:image/")) {
+      finalDataUrl = compressed;
+      finalMime = "image/jpeg";
+    }
+  }
+  if (finalDataUrl.length > 5_400_000) {
+    showToast(bi("单张图片过大（超过 4MB 限制），请压缩后重试", "Image exceeds 4MB limit"), true);
+    return null;
+  }
+  return {
+    id: `att_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 7)}`,
+    kind: "image",
+    name: (file.name || `image-${Date.now().toString().slice(-4)}.png`).slice(0, 80),
+    mimeType: finalMime,
+    dataUrl: finalDataUrl,
+    sizeBytes: Math.round((finalDataUrl.length * 3) / 4),
+  };
+}
+
+async function addImageFilesToGroup(groupId: string, files: FileList | File[]): Promise<void> {
+  const list = Array.from(files).filter((f) => f && f.type.startsWith("image/"));
+  if (list.length === 0) return;
+  const startEpoch = getGroupAttachmentEpoch(groupId);
+  groupCompressingCountByGroup.set(groupId, (groupCompressingCountByGroup.get(groupId) || 0) + 1);
+  lastRenderedShellHtml = "";
+  render();
+  try {
+    for (const f of list) {
+      if (getGroupAttachmentEpoch(groupId) !== startEpoch) break;
+      if (!snapshot?.groupChats.some((g) => g.id === groupId)) break;
+      if (getGroupAttachments(groupId).length >= 4) {
+        showToast(bi("单条消息最多附带 4 张图片", "Up to 4 images per message"), true);
+        break;
+      }
+      const att = await compressImageFileToAttachment(f);
+      if (!att) continue;
+      if (!snapshot?.groupChats.some((g) => g.id === groupId)) break;
+      const merged = mergeCompressedAttachment({
+        liveAttachments: getGroupAttachments(groupId),
+        startEpoch,
+        currentEpoch: getGroupAttachmentEpoch(groupId),
+        incoming: att,
+        maxCount: 4,
+      });
+      if (merged.status === "stale") break;
+      if (merged.status === "limit") {
+        showToast(bi("单条消息最多附带 4 张图片", "Up to 4 images per message"), true);
+        break;
+      }
+      groupAttachmentsByGroup.set(groupId, merged.next);
+      lastRenderedShellHtml = "";
+      render();
+    }
+  } finally {
+    const remaining = Math.max(0, (groupCompressingCountByGroup.get(groupId) || 1) - 1);
+    if (remaining === 0) groupCompressingCountByGroup.delete(groupId);
+    else groupCompressingCountByGroup.set(groupId, remaining);
+    lastRenderedShellHtml = "";
+    render();
+  }
+}
+
+async function convertDataUrlToPng(dataUrl: string): Promise<string> {
+  if (dataUrl.toLowerCase().startsWith("data:image/png;base64,")) return dataUrl;
+  return await new Promise<string>((resolve, reject) => {
+    const img = new Image();
+    img.onload = () => {
+      try {
+        const c = document.createElement("canvas");
+        c.width = img.naturalWidth || 800;
+        c.height = img.naturalHeight || 600;
+        const ctx = c.getContext("2d");
+        if (!ctx) { reject(new Error("Canvas unavailable")); return; }
+        ctx.drawImage(img, 0, 0);
+        resolve(c.toDataURL("image/png"));
+      } catch (e) {
+        reject(e);
+      }
+    };
+    img.onerror = () => reject(new Error("Failed to decode image"));
+    img.src = dataUrl;
+  });
+}
+
+function getGroupDraft(groupId: string): string {
+  return groupDraftByGroup.get(groupId) || "";
+}
+
+function setGroupDraft(groupId: string, value: string): number {
+  groupDraftByGroup.set(groupId, value);
+  const nextVer = (groupDraftVersionByGroup.get(groupId) || 0) + 1;
+  groupDraftVersionByGroup.set(groupId, nextVer);
+  return nextVer;
+}
+
+function getGroupDraftVersion(groupId: string): number {
+  return groupDraftVersionByGroup.get(groupId) || 0;
+}
+let syncPassphrase = "";
+
+const AVATAR_GRADIENTS = [
+  "linear-gradient(135deg, #0058d6, #2589ff)",
+  "linear-gradient(135deg, #0284c7, #06b6d4)",
+  "linear-gradient(135deg, #059669, #10b981)",
+  "linear-gradient(135deg, #d97706, #f59e0b)",
+  "linear-gradient(135deg, #4f46e5, #6366f1)",
+  "linear-gradient(135deg, #0f766e, #0284c7)",
+];
+
+function avatarGradientFor(seed: string): string {
+  let hash = 0;
+  for (let i = 0; i < seed.length; i += 1) {
+    hash = (hash * 31 + seed.charCodeAt(i)) >>> 0;
+  }
+  return AVATAR_GRADIENTS[hash % AVATAR_GRADIENTS.length];
+}
+
+type ModalState =
+  | null
+  | {
+      kind: "account";
+      editingId: string | null;
+      alias: string;
+      email: string;
+      note: string;
+      tags: string;
+      proxyUrl: string;
+      timezone: string;
+      cookieText: string;
+      proxyTestMsg: string;
+    }
+  | {
+      kind: "quick_prompts";
+      editingId: string | null;
+      label: string;
+      content: string;
+    }
+  | {
+      kind: "group";
+      editingId: string | null;
+      name: string;
+      members: MemberKey[];
+      templateId?: string | null;
+      workflowMode?: GroupWorkflowMode;
+      sharedContext?: string;
+    }
+  | {
+      kind: "group_share";
+      groupId: string;
+      scope: "latest_round" | "all";
+      theme: "light" | "dark";
+      redactEmails: boolean;
+      previewDataUrl: string;
+      rendering: boolean;
+      error: string;
+      renderSeq: number;
+      stats: ShareCardRenderResult | null;
+    }
+  | {
+      kind: "image_preview";
+      src: string;
+      name: string;
+    }
+  | {
+      kind: "external_agents";
+      editingId: string | null;
+      agentKind: ExternalAgentKind;
+      name: string;
+      baseUrl: string;
+      apiKey: string;
+      model: string;
+      command: string;
+      args: string;
+      workdir: string;
+    }
+  | {
+      kind: "muse_code_provider";
+      editingId: string | null;
+      preset: MuseCodePresetKind;
+      name: string;
+      baseUrl: string;
+      apiKey: string;
+      model: string;
+      authMode: MuseCodeAuthMode;
+      testing: boolean;
+      testResult: MuseCodeTestResult | null;
+      availableModels: string[];
+    }
+  | {
+      kind: "group_knowledge";
+      groupId: string;
+      tab: "context" | "skills" | "roles";
+      sharedContext: string;
+      sharedSkills: GroupSharedSkill[];
+      memberRoles: Record<string, string>;
+    }
+  | {
+      kind: "skill_editor";
+      editingId: string | null;
+      name: string;
+      slug: string;
+      description: string;
+      category: string;
+      scope: SkillScope;
+      content: string;
+    }
+  | {
+      kind: "plugin_install";
+      rawJson: string;
+    }
+  | {
+      kind: "plugin_config";
+      pluginId: string;
+      customCss: string;
+      extraDanger: string;
+      cooldownMs: number;
+      preferAlwaysAllow: boolean;
+      allowAllPermissions: boolean;
+      intervalMins: number;
+    }
+  | {
+      kind: "update";
+    }
+  | {
+      kind: "downloads";
+    }
+  | {
+      kind: "tasks";
+      loading: boolean;
+      items: ScheduledTaskItem[];
+    }
+  | {
+      kind: "command_palette";
+      query: string;
+    }
+  | {
+      kind: "pin_setup";
+      pin1: string;
+      pin2: string;
+      error: string;
+    }
+  | {
+      kind: "relay";
+      tab: "lan" | "remote";
+      selectedLanIdx: number;
+      portInput: string;
+      relayUrlInput: string;
+      testing?: boolean;
+      diagResult?: {
+        ok: boolean;
+        normalizedUrl: string;
+        summary: string;
+        hint: string;
+        steps: Array<{ id: string; label: string; ok: boolean; detail: string; ms?: number }>;
+      } | null;
+      troubleshootOpen?: boolean;
+      troubleshootInput?: string;
+      troubleshootOutcome?: {
+        status: "ok" | "warn" | "err";
+        title: string;
+        reason: string;
+        solution: string;
+        fixCommand?: string;
+        extractedUrl?: string;
+      } | null;
+    };
+
+function diagnoseRelayLogText(raw: string): {
+  status: "ok" | "warn" | "err";
+  title: string;
+  reason: string;
+  solution: string;
+  fixCommand?: string;
+  extractedUrl?: string;
+} {
+  const txt = (raw || "").trim();
+  const urlMatch = txt.match(/(?:wss?|https?):\/\/[a-z0-9._-]+(?::\d+)?(?:\/[^\s"'<>]*)?/i);
+  const extractedUrl = urlMatch ? urlMatch[0].replace(/[.,;)]+$/, "") : undefined;
+
+  if (/Could not detect a directory containing static files/i.test(txt)) {
+    return {
+      status: "err",
+      title: "部署目录或命令不对（误触发了静态网站检测）",
+      reason: "你在错误的目录下执行了部署命令（没有读到 relay-worker/wrangler.toml），导致 Wrangler 误以为你要部署一个静态网页。",
+      solution: "请先 cd 进入仓库里的 relay-worker 文件夹，再执行 npx wrangler deploy（不要用 pages deploy）。",
+      fixCommand: "cd relay-worker && npx wrangler deploy",
+    };
+  }
+  if (/new_sqlite_classes|must use.*sqlite|Durable Objects.*free plan|10097/i.test(txt)) {
+    return {
+      status: "err",
+      title: "Cloudflare 免费版需使用 SQLite Durable Object 迁移",
+      reason: "免费账号部署 Durable Objects 必须使用 new_sqlite_classes（本仓库最新版本已内置此配置）。",
+      solution: "请确保拉取了最新的 relay-worker/wrangler.toml，并在 relay-worker 目录重新执行部署。",
+      fixCommand: "cd relay-worker && npx wrangler deploy",
+    };
+  }
+  if (/workers\.dev subdomain|register a workers\.dev|10063/i.test(txt)) {
+    return {
+      status: "warn",
+      title: "Cloudflare 账号尚未开通 workers.dev 子域名",
+      reason: "新注册的 Cloudflare 账号首次部署 Worker 前，需要先在网页后台免费领取一个 workers.dev 子域名。",
+      solution: "打开 dash.cloudflare.com → 左侧「Workers & Pages」→ 按提示设置一次免费子域名，然后重新运行部署命令即可。",
+      fixCommand: "cd relay-worker && npx wrangler deploy",
+    };
+  }
+  if (/Authentication error|not logged in|CLOUDFLARE_API_TOKEN|10000|Unable to authenticate/i.test(txt)) {
+    return {
+      status: "err",
+      title: "尚未登录 Cloudflare 账号或登录已过期",
+      reason: "终端里的 Wrangler 没有拿到 Cloudflare 授权令牌。",
+      solution: "先运行登录命令在浏览器点「Allow」授权，再执行部署。",
+      fixCommand: "cd relay-worker && npx wrangler login && npx wrangler deploy",
+    };
+  }
+  if (/Missing entry-point|No wrangler\.(toml|json)|Could not resolve.*index\.js/i.test(txt)) {
+    return {
+      status: "err",
+      title: "当前目录缺少中继配置文件（wrangler.toml）",
+      reason: "终端没有处于 relay-worker 目录内。",
+      solution: "请先进入 muse-switcher 仓库的 relay-worker 目录再执行部署。",
+      fixCommand: "cd relay-worker && npx wrangler deploy",
+    };
+  }
+  if (/ENOTFOUND|ETIMEDOUT|ECONNRESET|ECONNREFUSED|fetch failed|certificate/i.test(txt)) {
+    return {
+      status: "err",
+      title: "终端网络无法连接 Cloudflare 接口",
+      reason: "当前终端未走代理，或本地网络屏蔽了 api.cloudflare.com。",
+      solution: "请在终端开启代理环境变量（HTTPS_PROXY）或开启系统增强模式后重试部署。",
+    };
+  }
+  if (/Uploaded|Published|Deployed/i.test(txt) && extractedUrl) {
+    return {
+      status: "ok",
+      title: "日志显示已部署成功！正在自动为你实测连通性…",
+      reason: `已从日志中识别到中继地址：${extractedUrl}`,
+      solution: "已自动填入上方输入框并开始实测 /health 与加密通道握手，请看上方检测结果。",
+      extractedUrl,
+    };
+  }
+  if (extractedUrl) {
+    return {
+      status: "ok",
+      title: "已识别到中继地址，正在自动实测是否可用…",
+      reason: `识别到地址：${extractedUrl}`,
+      solution: "已自动填入上方输入框并开始 3 项连通性自检，几秒后就能看到到底好没好。",
+      extractedUrl,
+    };
+  }
+  if (/ERROR|✘|failed|Exception|TypeError/i.test(txt)) {
+    return {
+      status: "err",
+      title: "检测到终端报错",
+      reason: "这条日志包含错误输出，尚未完成 Worker 部署。",
+      solution: "请确认：1) Node.js >= 18；2) 终端当前目录是 relay-worker；3) 已运行 npx wrangler login 登录 Cloudflare。",
+      fixCommand: "cd relay-worker && npx wrangler login && npx wrangler deploy",
+    };
+  }
+  return {
+    status: "warn",
+    title: "未识别到具体错误或中继域名",
+    reason: "你可以粘贴完整的终端输出（含报错行或 workers.dev 网址），或直接在上方输入中继地址点「测试中继」。",
+    solution: "标准一键部署命令如下：",
+    fixCommand: "cd relay-worker && npx wrangler login && npx wrangler deploy",
+  };
+}
+
+function makeQrSvg(text: string): string {
+  try {
+    const qr = qrcode(0, "M");
+    qr.addData(text);
+    qr.make();
+    return qr.createSvgTag({ scalable: true, margin: 2 });
+  } catch {
+    return `<div class="hint-text">二维码生成失败</div>`;
+  }
+}
+
+let modal: ModalState = null;
+let modalNeedsAnim = false;
+const DISMISSED_UPDATE_KEY = "muse_dismissed_update_ver_v1";
+let autoPromptedUpdateVer: string | null = null;
+
+function getDismissedUpdateVersion(): string {
+  try {
+    return localStorage.getItem(DISMISSED_UPDATE_KEY) || "";
+  } catch {
+    return "";
+  }
+}
+
+function rememberDismissedUpdateVersion(ver?: string | null): void {
+  if (!ver) return;
+  try {
+    localStorage.setItem(DISMISSED_UPDATE_KEY, ver);
+  } catch {
+    // ignore
+  }
+}
+
+function maybeAutoPromptUpdate(snap: ManagerSnapshot | null): void {
+  const upd = snap?.updateState;
+  if (!upd?.hasUpdate || !upd.latestVersion || upd.status !== "available") return;
+  if (modal !== null) return;
+  const ver = upd.latestVersion;
+  if (autoPromptedUpdateVer === ver || getDismissedUpdateVersion() === ver) return;
+  autoPromptedUpdateVer = ver;
+  void openModal({ kind: "update" });
+}
+
+function maskProxyUrl(raw: string): string {
+  try {
+    const u = new URL(raw);
+    return `${u.protocol}//${u.hostname}${u.port ? ":" + u.port : ""}`;
+  } catch {
+    return "独立代理";
+  }
+}
+
+function esc(s: unknown): string {
+  return String(s ?? "")
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&#39;");
+}
+
+function showToast(text: string, isError = false): void {
+  const displayText = resolveLang(languagePref) === "en-US" ? translateZhToEn(text) : text;
+  localToast = { text: displayText, isError };
+  if (toastTimer) window.clearTimeout(toastTimer);
+  toastTimer = window.setTimeout(() => {
+    localToast = null;
+    render();
+  }, 4500);
+  render();
+}
+
+function applyTheme(): void {
+  if (snapshot?.platform) {
+    document.documentElement.dataset.platform = snapshot.platform;
+  }
+  const mode = snapshot?.settings.theme ?? "system";
+  const prefersDark = window.matchMedia?.("(prefers-color-scheme: dark)").matches;
+  const resolved = mode === "system" ? (prefersDark ? "dark" : "light") : mode;
+  document.documentElement.dataset.theme = resolved;
+}
+
+async function openModal(next: ModalState): Promise<void> {
+  modalNeedsAnim = Boolean(next) && (!modal || modal.kind !== next?.kind);
+  modal = next;
+  await api.setModalOpen(Boolean(next));
+  render();
+}
+
+async function toggleSidebar(): Promise<void> {
+  sidebarCollapsed = !sidebarCollapsed;
+  await api.setSidebarCollapsed(sidebarCollapsed);
+  render();
+}
+
+async function runAction<T>(fn: () => Promise<T>, successMsg?: string): Promise<T | null> {
+  try {
+    const res = await fn();
+    if (successMsg) showToast(successMsg, false);
+    return res;
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    showToast(msg.replace(/^Error invoking remote method '[^']+':\s*(Error:\s*)?/, ""), true);
+    return null;
+  }
+}
+
+function memberId(k: MemberKey): string {
+  return `${k.kind}:${k.id}`;
+}
+
+function resolveMemberName(k: MemberKey): string {
+  if (!snapshot) return k.id;
+  if (k.kind === "muse") {
+    return snapshot.accounts.find((a) => a.id === k.id)?.alias || "已删除 Muse 账号";
+  }
+  return snapshot.externalAgents.find((e) => e.id === k.id)?.name || "外部 Agent";
+}
+
+function getActiveGroup(): GroupChatRecord | null {
+  if (!snapshot || !snapshot.activeGroupId) return null;
+  return snapshot.groupChats.find((g) => g.id === snapshot!.activeGroupId) || null;
+}
+
+function getActiveAccount(): MuseAccountRecord | null {
+  if (!snapshot || !snapshot.activeAccountId) return null;
+  return snapshot.accounts.find((a) => a.id === snapshot!.activeAccountId) || null;
+}
+
+function formatBytes(bytes?: number | null): string {
+  if (!bytes || bytes <= 0) return "";
+  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+}
+
+function formatDownloadSize(bytes?: number | null): string {
+  const n = Number(bytes || 0);
+  if (!Number.isFinite(n) || n <= 0) return "0 KB";
+  if (n >= 1024 * 1024 * 1024) return `${(n / (1024 * 1024 * 1024)).toFixed(2)} GB`;
+  if (n >= 1024 * 1024) return `${(n / (1024 * 1024)).toFixed(1)} MB`;
+  return `${Math.max(1, Math.round(n / 1024))} KB`;
+}
+
+function summarizeDownloads(items: DownloadItemRecord[] | undefined) {
+  const list = items || [];
+  const active = list.filter((d) => d.status === "downloading");
+  const done = list.filter((d) => d.status === "done");
+  const received = active.reduce((acc, d) => acc + Math.max(0, d.receivedBytes || 0), 0);
+  const total = active.reduce((acc, d) => acc + Math.max(0, d.totalBytes || 0), 0);
+  const hasKnownTotal = active.length > 0 && active.every((d) => (d.totalBytes || 0) > 0) && total > 0;
+  const pct = hasKnownTotal ? Math.max(2, Math.min(100, (received / total) * 100)) : 0;
+  const metaText = hasKnownTotal
+    ? `${formatDownloadSize(received)} / ${formatDownloadSize(total)}`
+    : received > 0
+      ? `${formatDownloadSize(received)}`
+      : "准备中…";
+  return { list, active, done, received, total, hasKnownTotal, pct, metaText };
+}
+
+function renderSidebarDownloadPill(): string {
+  const summary = summarizeDownloads(snapshot?.downloads);
+  if (summary.active.length > 0) {
+    const label = `${summary.active.length} 个文件`;
+    return `
+      <button class="dl-pill" id="btn-open-downloads-modal" title="查看下载进度与文件">
+        <span class="dl-pill-count">${esc(label)}</span>
+        <span class="dl-pill-meta" data-dl-pill-meta="1">${esc(summary.metaText)}</span>
+        <span class="dl-pill-chev" aria-hidden="true">
+          <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><polyline points="9 18 15 12 9 6"/></svg>
+        </span>
+        <span class="dl-pill-track">
+          <span class="dl-pill-fill ${summary.hasKnownTotal ? "" : "indeterminate"}" data-dl-pill-bar="1" style="width:${summary.hasKnownTotal ? summary.pct.toFixed(1) : "38"}%"></span>
+        </span>
+      </button>
+    `;
+  }
+  if (summary.done.length > 0) {
+    const latest = summary.done[0];
+    return `
+      <button class="dl-pill done" id="btn-open-downloads-modal" title="查看最近下载的文件">
+        <span class="dl-pill-dot"></span>
+        <span class="dl-pill-count">已保存 ${summary.done.length} 个</span>
+        <span class="dl-pill-meta">${esc(latest.filename)}</span>
+        <span class="dl-pill-chev" aria-hidden="true">
+          <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><polyline points="9 18 15 12 9 6"/></svg>
+        </span>
+        <span class="dl-pill-track">
+          <span class="dl-pill-fill done" style="width:100%"></span>
+        </span>
+      </button>
+    `;
+  }
+  return "";
+}
+
+function sectionHasSidebar(sec: AppSection): boolean {
+  return sec === "accounts" || sec === "groups" || sec === "skills_plugins";
+}
+
+// ------------------------------------------------------------------ Unified Top Bar
+
+let usageRange: UsageRange = "today";
+
+function renderTopBar(): string {
+  if (!snapshot) return "";
+  if (miniMode) {
+    const chips = snapshot.accounts
+      .map((acc) => {
+        const active = acc.id === snapshot?.activeAccountId;
+        const avHtml = acc.avatarUrl
+          ? `<img src="${esc(acc.avatarUrl)}" alt="" />`
+          : esc((acc.alias || "M").slice(0, 1).toUpperCase());
+        return `
+          <button class="mini-acc-chip ${active ? "active" : ""}" data-mini-select-acc="${esc(acc.id)}" data-no-drag="1" title="${esc(acc.alias)}">
+            <span class="mini-acc-av" style="${acc.avatarUrl ? "" : `background:${avatarGradientFor(acc.id)}`}">${avHtml}</span>
+            <span>${esc(acc.alias.slice(0, 10))}</span>
+          </button>
+        `;
+      })
+      .join("");
+    return `
+      <header class="topbar mini-topbar" data-window-drag="1">
+        <div class="topbar-left" style="gap:6px;flex:1;min-width:0">
+          <div class="mini-acc-rail" data-no-drag="1">${chips}</div>
+        </div>
+        <div class="topbar-right" style="gap:4px">
+          <button class="top-icon-btn" id="btn-toggle-mini-mode" data-no-drag="1" title="${t("miniExpand", languagePref)} (${modKeyLabel()}M)">${ICO.layout}</button>
+        </div>
+      </header>
+    `;
+  }
+  const sec = snapshot.activeSection;
+  const isDark = document.documentElement.dataset.theme === "dark";
+  const hasSidebar = sectionHasSidebar(sec);
+  const upd = snapshot.updateState;
+
+  let updateBtnHtml = "";
+  if (upd?.status === "downloading" || upd?.status === "installing") {
+    const pct = Math.round((upd.progress || 0) * 100);
+    updateBtnHtml = `<button class="update-pill" id="btn-open-update-modal" data-no-drag="1">${ICO.download} ${t("updating", languagePref)} ${pct}%</button>`;
+  } else if (upd?.hasUpdate && upd.latestVersion) {
+    updateBtnHtml = `<button class="update-pill pulse" id="btn-open-update-modal" data-no-drag="1" title="${bi("发现新版本，点击查看并自动更新", "New version available")}">${ICO.sparkles} ${t("updatePrefix", languagePref)} v${esc(upd.latestVersion)}</button>`;
+  }
+
+  let primaryCta = `<button class="btn sm primary" id="btn-top-primary-cta" data-no-drag="1">${ICO.plus} ${t("addAccount", languagePref)}</button>`;
+  if (sec === "groups") {
+    primaryCta = `<button class="btn sm primary" id="btn-top-primary-cta" data-no-drag="1">${ICO.plus} ${t("newGroup", languagePref)}</button>`;
+  } else if (sec === "skills_plugins") {
+    primaryCta =
+      skillsTab === "skills"
+        ? `<button class="btn sm primary" id="btn-top-primary-cta" data-no-drag="1">${ICO.plus} ${t("newSkill", languagePref)}</button>`
+        : skillsTab === "plugins"
+          ? `<button class="btn sm primary" id="btn-top-primary-cta" data-no-drag="1">${ICO.plus} ${t("installPlugin", languagePref)}</button>`
+          : `<button class="btn sm primary" id="btn-top-primary-cta" data-no-drag="1">${ICO.refresh} ${bi("盘点当前账号", "Audit Active Account")}</button>`;
+  } else if (sec === "muse_code") {
+    primaryCta = `<button class="btn sm primary" id="btn-top-primary-cta" data-no-drag="1">${ICO.plus} ${bi("新增供应商", "Add Provider")}</button>`;
+  } else if (sec === "sync" || sec === "settings" || sec === "usage") {
+    primaryCta = `<button class="btn sm" id="btn-back-workspace" data-no-drag="1">${t("backWorkspace", languagePref)}</button>`;
+  }
+
+  const pendingAuthIds = new Set(
+    (snapshot.accountBotStates || []).filter((b) => b.status === "needs_auth").map((b) => b.accountId)
+  );
+  const pendingAuthCount = snapshot.accounts.filter((a) => pendingAuthIds.has(a.id)).length;
+
+  return `
+    <header class="topbar" data-window-drag="1">
+      <div class="topbar-left">
+        ${
+          hasSidebar
+            ? `<button class="top-icon-btn ${sidebarCollapsed ? "" : "active"} ${sidebarCollapsed && pendingAuthCount > 0 ? "has-alert-dot" : ""}" id="btn-toggle-sidebar" data-no-drag="1" title="${pendingAuthCount > 0 ? `有 ${pendingAuthCount} 个账号等待确认，展开侧栏查看` : `展开 / 收起侧栏 (${modKeyLabel()}\\)`}">${ICO.sidebar}</button>`
+            : ""
+        }
+        <div class="brand-pill">
+          <div class="brand-mark">${BRAND_LOGO_SVG}</div>
+          <span class="brand-name">Muse Switcher</span>
+        </div>
+      </div>
+
+      <nav class="topbar-nav" data-no-drag="1">
+        <button class="nav-pill ${sec === "accounts" ? "active" : ""}" data-nav="accounts">
+          ${ICO.layers}
+          <span>${t("navAccounts", languagePref)}</span>
+          ${
+            pendingAuthCount > 0
+              ? `<span class="nav-alert-pill" title="${bi(`${pendingAuthCount} 个账号等待确认/批准`, `${pendingAuthCount} account(s) awaiting approval`)}">${t("pendingApprovalCount", languagePref)} ${pendingAuthCount}</span>`
+              : snapshot.accounts.length > 0
+                ? `<span class="nav-count">${snapshot.accounts.length}</span>`
+                : ""
+          }
+        </button>
+        <button class="nav-pill ${sec === "groups" ? "active" : ""}" data-nav="groups">
+          ${ICO.groups}
+          <span>${t("navGroups", languagePref)}</span>
+          ${snapshot.groupChats.length > 0 ? `<span class="nav-count">${snapshot.groupChats.length}</span>` : ""}
+        </button>
+        <button class="nav-pill ${sec === "skills_plugins" ? "active" : ""}" data-nav="skills_plugins">
+          ${ICO.puzzle}
+          <span>${t("navSkills", languagePref)}</span>
+        </button>
+        <button class="nav-pill ${sec === "muse_code" ? "active" : ""}" data-nav="muse_code">
+          ${ICO.terminal}
+          <span>Muse Code</span>
+          ${(snapshot.museCodeProviders?.length ?? 0) > 0 ? `<span class="nav-count">${snapshot.museCodeProviders!.length}</span>` : ""}
+        </button>
+      </nav>
+
+      <div class="topbar-right">
+        ${updateBtnHtml}
+        ${snapshot.accounts.length > 1 ? `<button class="top-icon-btn ${isSplitViewActive() ? "active" : ""}" id="btn-toggle-split-view" data-no-drag="1" title="${bi(`双号分屏对照 (${modKeyLabel()}⇧\\)`, `Split View (${modKeyLabel()}Shift+\\)`)}">${ICO.columns}</button>` : ""}
+        <button class="top-icon-btn ${sec === "usage" ? "active" : ""}" data-nav="usage" data-no-drag="1" title="${bi("用量统计看板", "Usage & Token Analytics")}">${ICO.chart}</button>
+        <button class="top-icon-btn" id="btn-open-tasks-modal" data-no-drag="1" title="${t("tasksTitle", languagePref)}">${ICO.calendar}</button>
+        <button class="top-icon-btn" id="btn-toggle-mini-mode" data-no-drag="1" title="${t("miniModeTitle", languagePref)}">${ICO.miniWin}</button>
+        ${privacyPin ? `<button class="top-icon-btn" id="btn-lock-now" data-no-drag="1" title="${t("settingsPinLockNow", languagePref)}">${ICO.lock}</button>` : ""}
+        <button class="top-icon-btn ${snapshot.relayState?.running ? "has-online-dot" : ""}" id="btn-open-relay-modal" data-no-drag="1" title="${snapshot.relayState?.running ? bi("手机互联运行中 · 点击查看扫码配对", "Mobile Relay running") : bi("手机互联（Muse Relay）· 手机扫码连接多个 Muse 账号", "Mobile Relay Pairing")}">${ICO.phone}</button>
+        <button class="top-icon-btn ${sec === "sync" ? "active" : ""}" data-nav="sync" data-no-drag="1" title="加密备份与 WebDAV 同步">${ICO.sync}</button>
+        <button class="top-icon-btn ${sec === "settings" ? "active" : ""}" data-nav="settings" data-no-drag="1" title="偏好设置与检查更新">${ICO.settings}</button>
+        <button class="top-icon-btn top-lang-btn" id="btn-toggle-lang" data-no-drag="1" data-no-i18n="1" title="${resolveLang(languagePref) === "zh-CN" ? "Switch to English" : "切换为简体中文"}">${resolveLang(languagePref) === "zh-CN" ? "EN" : "中"}</button>
+        <button class="top-icon-btn" id="btn-toggle-theme" data-no-drag="1" title="切换深浅色主题">${isDark ? ICO.sun : ICO.moon}</button>
+        <div class="top-divider"></div>
+        ${primaryCta}
+      </div>
+    </header>
+  `;
+}
+
+// ------------------------------------------------------------------ Sidebar
+
+let draggedAccountId: string | null = null;
+
+function renderAccountCard(acc: MuseAccountRecord, idx: number): string {
+  if (!snapshot) return "";
+  const isActive = snapshot.activeAccountId === acc.id;
+  const isWarm = snapshot.warmAccountIds.includes(acc.id);
+  const isSyncing = (snapshot.syncingAccountIds || []).includes(acc.id);
+  const pageErr = snapshot.accountErrors.find((e) => e.accountId === acc.id);
+  const botState = (snapshot.accountBotStates || []).find((b) => b.accountId === acc.id)?.status || "idle";
+  const statusCls = pageErr
+    ? "err"
+    : acc.authState === "logged_out"
+      ? "err"
+      : botState === "needs_auth"
+        ? "warn pulse"
+        : botState === "working"
+          ? "working pulse"
+          : acc.authState === "authenticated"
+            ? "ok"
+            : "warn";
+  const expiry = formatRemainingExpiry(acc.cookieExpiresAtMs, acc.cookieSessionOnly);
+  const initial = (acc.alias || "M").slice(0, 1).toUpperCase();
+  const grad = avatarGradientFor(acc.id || acc.alias);
+
+  let quotaHtml = "";
+  if (acc.quotaDetail) {
+    const d = acc.quotaDetail;
+    const pct = d.planUsedPercent ?? 0;
+    const fillCls = pct >= 95 ? "danger" : pct >= 80 ? "warn" : "";
+    const extraPct = typeof d.extraUsedPercent === "number" ? d.extraUsedPercent : null;
+    const extraFillCls = extraPct !== null ? (extraPct >= 95 ? "danger" : extraPct >= 80 ? "warn" : "") : "";
+    quotaHtml = `
+      <div class="quota-box">
+        <div class="quota-row">
+          <span class="quota-label">${esc(d.planLabel)}</span>
+          <strong class="quota-val">${esc(d.planValue)}</strong>
+        </div>
+        ${
+          typeof d.planUsedPercent === "number"
+            ? `<div class="quota-bar"><div class="quota-fill ${fillCls}" style="width:${pct}%"></div></div>`
+            : ""
+        }
+        ${d.planSubtext ? `<div class="quota-row"><span style="color:var(--text-muted)">${esc(d.planSubtext)}</span></div>` : ""}
+        ${
+          d.extraLabel
+            ? `<div class="quota-row quota-row-extra">
+                <span class="quota-label">${esc(d.extraLabel)}</span>
+                <strong class="quota-val">${esc(d.extraValue || "")}</strong>
+              </div>
+              ${extraPct !== null ? `<div class="quota-bar"><div class="quota-fill ${extraFillCls}" style="width:${extraPct}%"></div></div>` : ""}`
+            : ""
+        }
+      </div>
+    `;
+  } else if (acc.quotaText && acc.quotaText !== "正在同步额度…") {
+    quotaHtml = `<div class="quota-box"><div class="quota-row"><span>额度</span><strong>${esc(acc.quotaText)}</strong></div></div>`;
+  } else if (isSyncing && acc.authState !== "logged_out") {
+    quotaHtml = `<div class="quota-box"><div class="quota-row"><span style="color:var(--text-muted)">正在同步额度与状态…</span></div><div class="quota-bar"><div class="quota-fill syncing" style="width:45%"></div></div></div>`;
+  }
+
+  // Only the currently active account is expanded; prewarmed background accounts stay cleanly collapsed
+  const isExpanded = isActive;
+  const subText =
+    acc.email ||
+    acc.note ||
+    (acc.authState === "authenticated"
+      ? isSyncing
+        ? "已登录 · 正在同步邮箱与额度…"
+        : "已登录（点邮箱图标识别）"
+      : "待登录");
+
+  if (!isExpanded) {
+    let compactBarPct: number | null = null;
+    let compactBarCls = "";
+    let compactQuotaLabel = "";
+    if (acc.authState === "logged_out") {
+      compactQuotaLabel = "未登录";
+    } else if (pageErr) {
+      compactQuotaLabel = "状态异常";
+    } else if (acc.quotaDetail) {
+      const d = acc.quotaDetail;
+      const pPct = typeof d.planUsedPercent === "number" ? d.planUsedPercent : null;
+      const ePct = typeof d.extraUsedPercent === "number" ? d.extraUsedPercent : null;
+      const safePlanLabel = d.planLabel || bi("基础额度", "Plan");
+      if (pPct !== null && pPct >= 100 && ePct !== null) {
+        compactBarPct = ePct;
+        compactBarCls = ePct >= 95 ? "danger" : ePct >= 80 ? "warn" : "";
+        compactQuotaLabel = `基础已满 · 额外 ${ePct}%`;
+      } else if (pPct !== null) {
+        compactBarPct = pPct;
+        compactBarCls = pPct >= 95 ? "danger" : pPct >= 80 ? "warn" : "";
+        compactQuotaLabel = `${safePlanLabel} ${pPct}%`;
+      } else {
+        compactQuotaLabel = d.planValue || safePlanLabel;
+      }
+    } else if (isSyncing) {
+      compactQuotaLabel = "同步额度中…";
+    } else if (acc.quotaText && acc.quotaText !== "正在同步额度…") {
+      compactQuotaLabel = acc.quotaText;
+    } else {
+      compactQuotaLabel = acc.email || "点击切换";
+    }
+
+    const compactExpiry =
+      acc.authState !== "logged_out"
+        ? expiry.text.replace(/^剩余\s*/, "")
+        : "未登录";
+
+    const needsAuth = botState === "needs_auth";
+    const compactTitle = `${acc.email || acc.alias}${needsAuth ? " · 等待确认 / 批准，点击前往" : isWarm ? " · 已后台预热，点击秒切" : ""}`;
+    const warmPill =
+      needsAuth
+        ? `<span class="compact-warm-pill warn pulse-badge">待确认</span>`
+        : botState === "working"
+          ? `<span class="compact-warm-pill working">工作中</span>`
+          : isWarm
+            ? `<span class="compact-warm-pill" title="已后台预热，点击即可秒切">秒切</span>`
+            : "";
+    const pinBadge = acc.pinned ? `<span class="acc-pin-badge" title="已置顶">${ICO.pin}</span>` : "";
+    const tagPills =
+      acc.tags && acc.tags.length > 0
+        ? `<div class="acc-tag-row compact">${acc.tags.slice(0, 3).map((t) => `<span class="acc-tag-pill">${esc(t)}</span>`).join("")}</div>`
+        : "";
+
+    return `
+      <div class="acc-card compact ${isWarm ? "warm-ready" : ""} ${acc.pinned ? "pinned" : ""} ${needsAuth ? "needs-auth" : ""}" data-select-account="${esc(acc.id)}" draggable="true" title="${esc(compactTitle)}">
+        <div class="acc-head">
+          <div class="acc-avatar-wrap">
+            <div class="acc-avatar compact ${acc.avatarUrl ? "has-photo" : ""}" style="${acc.avatarUrl ? "" : `background:${grad}`}">
+              ${acc.avatarUrl ? `<img src="${esc(acc.avatarUrl)}" alt="" draggable="false" />` : esc(initial)}
+            </div>
+            <span class="acc-status-ring ${statusCls}"></span>
+          </div>
+          <div class="acc-main">
+            <div class="acc-name-row">
+              ${pinBadge}
+              <span class="acc-name">${esc(acc.alias)}</span>
+              ${warmPill}
+              <span class="compact-expiry ${expiry.tone}">${esc(compactExpiry)}</span>
+              ${idx < 9 ? `<span class="kbd">${modKeyLabel()}${idx + 1}</span>` : ""}
+            </div>
+            ${
+              needsAuth
+                ? `<div class="compact-auth-hint">等待确认 / 批准 · 点击前往处理</div>`
+                : `<div class="compact-quota-row">
+                    ${
+                      isSyncing && compactBarPct === null
+                        ? `<div class="quota-bar compact"><div class="quota-fill syncing" style="width:45%"></div></div>`
+                        : compactBarPct !== null
+                          ? `<div class="quota-bar compact"><div class="quota-fill ${compactBarCls}" style="width:${compactBarPct}%"></div></div>`
+                          : ""
+                    }
+                    <span class="compact-quota-text ${pageErr || acc.authState === "logged_out" ? "danger" : ""}">${esc(compactQuotaLabel)}</span>
+                  </div>`
+            }
+            ${tagPills}
+          </div>
+        </div>
+      </div>
+    `;
+  }
+
+  return `
+    <div class="acc-card ${isActive ? "active" : ""} ${acc.pinned ? "pinned" : ""} ${botState === "needs_auth" ? "needs-auth" : ""}" data-select-account="${esc(acc.id)}" draggable="true">
+      <div class="acc-head">
+        <div class="acc-avatar-wrap">
+          <div class="acc-avatar ${acc.avatarUrl ? "has-photo" : ""}" style="${acc.avatarUrl ? "" : `background:${grad}`}">
+            ${acc.avatarUrl ? `<img src="${esc(acc.avatarUrl)}" alt="" draggable="false" />` : esc(initial)}
+          </div>
+          <span class="acc-status-ring ${statusCls}" title="${esc(pageErr?.message || (botState === "working" ? "Muse Bot 工作中" : botState === "needs_auth" ? "等待授权确认" : acc.authState))}"></span>
+        </div>
+        <div class="acc-main">
+          <div class="acc-name-row">
+            ${acc.pinned ? `<span class="acc-pin-badge" title="已置顶">${ICO.pin}</span>` : ""}
+            <span class="acc-name">${esc(acc.alias)}</span>
+            ${idx < 9 ? `<span class="kbd">${modKeyLabel()}${idx + 1}</span>` : ""}
+          </div>
+          <div class="acc-sub">${esc(subText)}</div>
+        </div>
+      </div>
+
+      ${pageErr ? `<div class="msg-err">${esc(pageErr.message)}</div>` : ""}
+      ${quotaHtml}
+
+      <div class="acc-meta-row">
+        ${acc.authState !== "logged_out" ? `<span class="badge ${expiry.tone}">${esc(expiry.text)}</span>` : `<span class="badge danger">未登录</span>`}
+        ${acc.proxyUrl ? `<span class="badge muted" title="${esc(maskProxyUrl(acc.proxyUrl))}">独立代理</span>` : ""}
+        ${botState === "working" ? `<span class="badge">工作中</span>` : botState === "needs_auth" ? `<span class="badge warn">待授权</span>` : isWarm ? `<span class="badge ok">在线</span>` : ""}
+        ${isSyncing ? `<span class="badge muted">同步中</span>` : ""}
+        ${(acc.tags || []).map((t) => `<span class="acc-tag-pill">${esc(t)}</span>`).join("")}
+      </div>
+
+      <div class="acc-ops" data-stop-prop="1">
+        <button class="btn xs ghost" data-edit-account="${esc(acc.id)}" title="账号设置 / 标签 / 代理 / Cookie">${ICO.sliders} 配置</button>
+        <div class="spacer"></div>
+        <button class="icon-op ${acc.pinned ? "active" : ""}" data-pin-account="${esc(acc.id)}" title="${acc.pinned ? "取消置顶" : "置顶账号"}">${ICO.pin}</button>
+        <button class="icon-op" data-copy-cookie="${esc(acc.id)}" title="复制 Cookie (Netscape)">${ICO.cookie}</button>
+        <button class="icon-op" data-meta-center="${esc(acc.id)}" title="打开 Meta 账户中心识别邮箱">${ICO.mail}</button>
+        <button class="icon-op" data-clear-account="${esc(acc.id)}" title="清理容器并重新登录">${ICO.logout}</button>
+        <button class="icon-op danger" data-delete-account="${esc(acc.id)}" title="删除账号">${ICO.trash}</button>
+      </div>
+    </div>
+  `;
+}
+
+const GITHUB_REPO_URL = "https://github.com/lucaisgrowing/muse-switcher";
+const GITHUB_ISSUE_URL = "https://github.com/lucaisgrowing/muse-switcher/issues/new";
+const WEBSITE_URL_ZH = "https://museswitcher.org/zh.html";
+const WEBSITE_URL_EN = "https://museswitcher.org/";
+const COMMUNITY_URL_ZH = "https://museswitcher.org/zh.html#community";
+const COMMUNITY_URL_EN = "https://github.com/lucaisgrowing/muse-switcher#community";
+
+function renderSidebarCommunityBanner(): string {
+  const isEn = resolveLang(languagePref) === "en-US";
+  const siteUrl = isEn ? WEBSITE_URL_EN : WEBSITE_URL_ZH;
+  const communityUrl = isEn ? COMMUNITY_URL_EN : COMMUNITY_URL_ZH;
+  return `
+    <div class="gh-dock">
+      <button class="gh-dock-btn issue" data-open-url="${siteUrl}" title="${bi("访问 Muse Switcher 官网与生态推荐", "Visit Official Website")}">
+        <span class="gh-dock-ico">${ICO.globe}</span>
+        <span>${bi("官网", "Site")}</span>
+      </button>
+      <span class="gh-dock-sep"></span>
+      <button class="gh-dock-btn issue" data-open-url="${communityUrl}" title="${bi("加入官方交流群（微信 / Telegram）", "Join Official Community Group")}">
+        <span class="gh-dock-ico">${ICO.accounts}</span>
+        <span>${bi("交流群", "Group")}</span>
+      </button>
+      <span class="gh-dock-sep"></span>
+      <button class="gh-dock-btn star" data-open-url="${GITHUB_REPO_URL}" title="${bi("喜欢请在 GitHub 点个 Star", "Star on GitHub")}">
+        <span class="gh-dock-ico">${ICO.github}</span>
+        <span>Star</span>
+      </button>
+    </div>
+  `;
+}
+
+function isWinPlatform(): boolean {
+  return snapshot?.platform === "win32";
+}
+
+function modKeyLabel(): string {
+  return isWinPlatform() ? "Ctrl+" : "⌘";
+}
+
+function revealInFolderLabel(): string {
+  return isWinPlatform() ? "在资源管理器中显示" : "在访达中显示";
+}
+
+function renderSidebar(): string {
+  if (!snapshot || !sectionHasSidebar(snapshot.activeSection)) return "";
+
+  const hideSidebarNotice = sidebarCollapsed || miniMode;
+  const showSnapshotNotice = snapshot.notice && snapshot.notice !== dismissedSnapshotNotice;
+  const noticeHtml = hideSidebarNotice
+    ? ""
+    : localToast
+      ? `<div class="notice-bar ${localToast.isError ? "error" : ""}">
+          <span class="notice-bar-text">${esc(localToast.text)}</span>
+          <button class="notice-bar-close" id="btn-dismiss-notice" title="关闭提示">${ICO.close}</button>
+        </div>`
+      : showSnapshotNotice
+        ? `<div class="notice-bar">
+            <span class="notice-bar-text">${esc(snapshot.notice!)}</span>
+            <button class="notice-bar-close" id="btn-dismiss-notice" title="关闭提示">${ICO.close}</button>
+          </div>`
+        : "";
+
+  const collapsedCls = sidebarCollapsed ? "collapsed" : "";
+
+  if (snapshot.activeSection === "accounts") {
+    const q = accountSearch.trim().toLowerCase();
+    const allTags = Array.from(
+      new Set(snapshot.accounts.flatMap((a) => a.tags || []).map((t) => t.trim()).filter(Boolean))
+    );
+    if (selectedAccountTag && !allTags.includes(selectedAccountTag)) {
+      selectedAccountTag = "";
+    }
+    const filtered = snapshot.accounts
+      .map((acc, idx) => ({ acc, idx }))
+      .filter(({ acc }) => {
+        if (selectedAccountTag && !(acc.tags || []).includes(selectedAccountTag)) return false;
+        if (!q) return true;
+        return (
+          acc.alias.toLowerCase().includes(q) ||
+          (acc.email || "").toLowerCase().includes(q) ||
+          (acc.note || "").toLowerCase().includes(q) ||
+          (acc.tags || []).some((t) => t.toLowerCase().includes(q))
+        );
+      })
+      .sort((a, b) => Number(Boolean(b.acc.pinned)) - Number(Boolean(a.acc.pinned)) || a.idx - b.idx);
+
+    const tagBarHtml =
+      allTags.length > 0
+        ? `<div class="tag-filter-row">
+            <button class="tag-chip ${selectedAccountTag === "" ? "active" : ""}" data-filter-tag="">全部</button>
+            ${allTags.map((t) => `<button class="tag-chip ${selectedAccountTag === t ? "active" : ""}" data-filter-tag="${esc(t)}">${esc(t)}</button>`).join("")}
+          </div>`
+        : "";
+
+    const cards =
+      snapshot.accounts.length === 0
+        ? `<div class="hint-text" style="padding:18px 8px;text-align:center">暂无 Muse 账号。<br/>点击右上角「添加账号」开始使用。</div>`
+        : filtered.length === 0
+          ? `<div class="hint-text" style="padding:16px 8px;text-align:center">未找到匹配的账号。</div>`
+          : filtered.map(({ acc, idx }) => renderAccountCard(acc, idx)).join("");
+
+    const bgPendingAuth = snapshot.accounts.filter(
+      (a) =>
+        a.id !== snapshot!.activeAccountId &&
+        (snapshot!.accountBotStates || []).some((b) => b.accountId === a.id && b.status === "needs_auth")
+    );
+    const pendingAuthBanner =
+      bgPendingAuth.length > 0
+        ? `<button class="auth-alert-banner" data-select-account="${esc(bgPendingAuth[0].id)}" title="点击立即切换到该账号处理确认">
+            <span class="auth-alert-dot"></span>
+            <span class="auth-alert-text">${
+              bgPendingAuth.length === 1
+                ? `「${esc(bgPendingAuth[0].alias)}」等待确认 / 批准`
+                : `${bgPendingAuth.length} 个账号等待确认：${bgPendingAuth.slice(0, 2).map((a) => esc(a.alias)).join("、")}`
+            }</span>
+            <span class="auth-alert-go">前往 →</span>
+          </button>`
+        : "";
+
+    return `
+      <aside class="sidebar ${collapsedCls}">
+        <div class="sidebar-top">
+          <div class="search-box">
+            <span class="search-box-ico">${ICO.search}</span>
+            <input class="search-input" id="account-search-input" placeholder="筛选账号 / 邮箱 / 标签…" value="${esc(accountSearch)}" />
+          </div>
+          <button class="icon-op" id="btn-refresh-all" title="刷新所有账号额度">${ICO.refresh}</button>
+        </div>
+        ${tagBarHtml}
+        ${pendingAuthBanner}
+        ${noticeHtml}
+        <div class="sidebar-body">${cards}</div>
+        ${renderSidebarDownloadPill()}
+        ${renderSidebarCommunityBanner()}
+        <div class="sidebar-foot">
+          <span>${snapshot.accounts.length} 账号 · ${snapshot.warmAccountIds.length} 已预热</span>
+          <span class="kbd">${modKeyLabel()}1-9 切号</span>
+        </div>
+      </aside>
+    `;
+  }
+
+  if (snapshot.activeSection === "groups") {
+    const groupCards =
+      snapshot.groupChats.length === 0
+        ? `<div class="hint-text" style="padding:18px 8px;text-align:center">暂无群聊。<br/>将多个 Muse 账号或外部 Agent 拉入同一群聊协作。</div>`
+        : snapshot.groupChats
+            .map((g) => {
+              const active = snapshot!.activeGroupId === g.id;
+              const modeLabel =
+                g.workflowMode === "commander"
+                  ? bi("指挥官", "Commander")
+                  : g.workflowMode === "review"
+                    ? bi("评审流", "Review")
+                    : g.workflowMode === "a2a_relay"
+                      ? bi("A2A接力", "A2A")
+                      : bi("并行", "Parallel");
+              return `
+                <div class="acc-card ${active ? "active" : ""}" data-select-group="${esc(g.id)}">
+                  <div class="acc-name-row">
+                    <span class="acc-name">${esc(g.name)}</span>
+                    <span class="badge">${modeLabel}</span>
+                    <span class="badge muted">${g.members.length}人</span>
+                  </div>
+                  <div class="acc-sub">${g.messages.length} 条消息 · ${g.sharedSkills.filter((s) => s.enabled).length} 技能已启用</div>
+                  <div class="acc-ops" data-stop-prop="1">
+                    <button class="btn xs ghost" data-edit-group="${esc(g.id)}">${ICO.edit} 成员</button>
+                    <div class="spacer"></div>
+                    <button class="icon-op danger" data-delete-group="${esc(g.id)}" title="删除群聊">${ICO.trash}</button>
+                  </div>
+                </div>
+              `;
+            })
+            .join("");
+
+    return `
+      <aside class="sidebar ${collapsedCls}">
+        <div class="sidebar-section-head">
+          <span class="sidebar-section-title">群聊列表</span>
+          <button class="btn xs" id="btn-manage-ext">${ICO.terminal} API/CLI (${snapshot.externalAgents.length})</button>
+        </div>
+        ${noticeHtml}
+        <div class="sidebar-body">${groupCards}</div>
+        ${renderSidebarDownloadPill()}
+        <div class="sidebar-foot">
+          <span>${snapshot.groupChats.length} 群聊 · ${snapshot.externalAgents.length} 外部成员</span>
+        </div>
+      </aside>
+    `;
+  }
+
+  // skills_plugins
+  const enabledSkills = snapshot.skills.filter((s) => s.enabled).length;
+  const enabledPlugins = snapshot.plugins.filter((p) => p.enabled).length;
+  return `
+    <aside class="sidebar ${collapsedCls}">
+      <div class="sidebar-section-head">
+        <span class="sidebar-section-title">${bi("扩展分类", "Extensions")}</span>
+      </div>
+      ${noticeHtml}
+      <div class="sidebar-body">
+        <button class="sidebar-nav-item ${skillsTab === "skills" ? "active" : ""}" data-sp-tab="skills">
+          <span class="sidebar-nav-left">${ICO.book}<span>${bi("Skill 技能库", "Skills Library")}</span></span>
+          <span class="badge muted">${enabledSkills}/${snapshot.skills.length}</span>
+        </button>
+        <button class="sidebar-nav-item ${skillsTab === "sync_hub" ? "active" : ""}" data-sp-tab="sync_hub">
+          <span class="sidebar-nav-left">${ICO.sync}<span>${bi("跨号能力同步", "Skill & MCP Sync")}</span></span>
+          <span class="badge muted">${sharedCapabilities.length}</span>
+        </button>
+        <button class="sidebar-nav-item ${skillsTab === "plugins" ? "active" : ""}" data-sp-tab="plugins">
+          <span class="sidebar-nav-left">${ICO.puzzle}<span>${bi("Muse 插件管理", "Plugins")}</span></span>
+          <span class="badge muted">${enabledPlugins}/${snapshot.plugins.length}</span>
+        </button>
+        <div class="divider-h"></div>
+        <span class="sidebar-section-title" style="padding:2px 4px">${bi("快捷操作", "Quick Actions")}</span>
+        <button class="btn sm" id="btn-new-skill" style="justify-content:flex-start">${ICO.plus} ${bi("新建自定义 Skill", "New Custom Skill")}</button>
+        <button class="btn sm" id="btn-import-skill-md" style="justify-content:flex-start">${ICO.fileText} ${bi("导入 SKILL.md 文件", "Import SKILL.md")}</button>
+        <button class="btn sm" id="btn-scan-skill-dir" style="justify-content:flex-start">${ICO.folder} ${bi("扫描本地 Skills 目录", "Scan Local Folder")}</button>
+        <button class="btn sm" id="btn-install-plugin" style="justify-content:flex-start">${ICO.zap} ${bi("安装自定义插件 JSON", "Install Plugin JSON")}</button>
+        <button class="btn sm" id="btn-import-plugin-file" style="justify-content:flex-start">${ICO.upload} ${bi("从文件导入插件", "Import Plugin File")}</button>
+        <div class="panel-card" style="margin-top:auto;padding:12px">
+          <div class="panel-card-title" style="font-size:12px">${ICO.sparkles} ${bi("使用提示", "Tips")}</div>
+          <div class="hint-text">
+            ${bi(
+              "• 在 Muse 输入框输入 <code>/slug</code> 可直接呼出 Skill 快捷补全。<br/>• 「跨号能力同步」可盘点当前号的 Skill/MCP 并一键同步给其他账号。",
+              "• Type <code>/slug</code> in Muse composer for quick Skill autocomplete.<br/>• Use Skill & MCP Sync to audit one account and batch-sync to others."
+            )}
+          </div>
+        </div>
+      </div>
+    </aside>
+  `;
+}
+
+// ------------------------------------------------------------------ Stages
+
+function renderAccountsStage(): string {
+  const acc = getActiveAccount();
+  if (!acc || !snapshot) {
+    return `
+      <main class="stage dotted">
+        <div class="atelier-empty">
+          <div class="atelier-card">
+            <div class="atelier-left">
+              <div class="atelier-emblem">${BRAND_LOGO_SVG}</div>
+              <div class="atelier-kicker">MUSE SWITCHER · MACOS NATIVE</div>
+              <h2>在一个桌面里，<br/>并行驾驭多个 Muse</h2>
+              <p>告别浏览器反复扫码与 Cookie 串号。为每个 Meta Muse 账号分配独立 WebKit 容器、独立代理与额度探测，同时支持多号群聊与 SKILL.md 扩展。</p>
+              <div class="atelier-actions">
+                <button class="btn primary" id="btn-empty-add">${ICO.plus} 登录或导入 Muse 账号</button>
+                <button class="btn" id="btn-empty-legacy">${ICO.upload} 迁移旧版扩展备份</button>
+              </div>
+              <div class="hint-text" style="margin-top:4px;display:flex;align-items:center;gap:6px;flex-wrap:wrap">
+                <span>当前版本 v${esc(snapshot?.appVersion || "1.6.8")}</span>
+                <span>·</span>
+                <button class="btn xs ghost" id="btn-empty-check-update" style="padding:1px 6px">检查更新</button>
+                <span>·</span>
+                <button class="btn xs ghost" data-open-url="${GITHUB_REPO_URL}" title="喜欢请在 GitHub 点个 Star" style="padding:1px 6px">${ICO.github} Star</button>
+                <button class="btn xs ghost" data-open-url="${GITHUB_ISSUE_URL}" title="需要更多功能？请提 Issue" style="padding:1px 6px">${ICO.messageCircle} 反馈</button>
+              </div>
+            </div>
+            <div class="atelier-right">
+              <div class="atelier-steps">
+                <div class="atelier-step">
+                  <div class="step-num">01</div>
+                  <div>
+                    <strong>原生容器隔离</strong>
+                    <span>每个账号独占独立 WKWebsiteDataStore、Cookie、代理与时区，无刷新秒切不串号。</span>
+                  </div>
+                </div>
+                <div class="atelier-step">
+                  <div class="step-num">02</div>
+                  <div>
+                    <strong>多号协同群聊</strong>
+                    <span>将多个 Muse 与外部 API/CLI 拉入同一群聊，支持并行讨论、评审流与按额度智能选号。</span>
+                  </div>
+                </div>
+                <div class="atelier-step">
+                  <div class="step-num">03</div>
+                  <div>
+                    <strong>技能与插件工作流</strong>
+                    <span>兼容标准 SKILL.md、页内 /slash 技能补全、工具权限自动审批与对话一键导出。</span>
+                  </div>
+                </div>
+              </div>
+              <div class="atelier-shortcuts">
+                <span>快捷键：</span>
+                <span class="kbd" style="margin-left:0">${modKeyLabel()}1–9 切号</span>
+                <span class="kbd" style="margin-left:0">${modKeyLabel()}[ / ] 上下号</span>
+                <span class="kbd" style="margin-left:0">${modKeyLabel()}\\ 侧栏</span>
+              </div>
+            </div>
+          </div>
+        </div>
+      </main>
+    `;
+  }
+
+  const enabledSkills = snapshot.skills.filter((s) => s.enabled && s.scope !== "group_chat");
+  const skillOptions = enabledSkills
+    .map((s) => `<option value="${esc(s.id)}">/${esc(s.slug)} · ${esc(s.name)}</option>`)
+    .join("");
+  const grad = avatarGradientFor(acc.id || acc.alias);
+  const initial = (acc.alias || "M").slice(0, 1).toUpperCase();
+  const hasMultipleAccounts = snapshot.accounts.length > 1;
+  const planPct = acc.quotaDetail?.planUsedPercent ?? null;
+  const isQuotaTight = planPct !== null && planPct >= 90;
+  const quickPrompts = snapshot.quickPrompts || [];
+
+  return `
+    <main class="stage">
+      <div class="subbar">
+        <div class="nav-icon-group">
+          <button class="icon-op" id="btn-muse-back" title="后退">${ICO.arrowLeft}</button>
+          <button class="icon-op" id="btn-muse-forward" title="前进">${ICO.arrowRight}</button>
+          <button class="icon-op" id="btn-muse-home" title="新建对话 / 回到 Muse 首页">${ICO.home}</button>
+        </div>
+        <div class="acc-avatar ${acc.avatarUrl ? "has-photo" : ""}" style="width:22px;height:22px;border-radius:6px;font-size:10.5px;${acc.avatarUrl ? "" : `background:${grad}`}">
+          ${acc.avatarUrl ? `<img src="${esc(acc.avatarUrl)}" alt="" draggable="false" />` : esc(initial)}
+        </div>
+        <span class="subbar-title">${esc(acc.alias)}</span>
+        ${acc.proxyUrl ? `<span class="badge muted">${esc(maskProxyUrl(acc.proxyUrl))}</span>` : ""}
+        <div class="spacer"></div>
+        ${
+          hasMultipleAccounts
+            ? `<button class="btn sm ${isQuotaTight ? "warn-soft" : ""}" id="btn-switch-best-quota" title="自动切换到剩余额度最充裕的账号">${ICO.zap} ${isQuotaTight ? "额度将满 · 切充裕号" : "最充裕号"}</button>
+               <button class="btn sm" id="btn-continue-best" title="提取当前对话上下文，切到额度最充裕账号继续聊">${ICO.cornerUpRight} 续聊</button>`
+            : ""
+        }
+        <button class="btn sm" id="btn-open-spaces" title="打开 Muse Spaces">${ICO.layout} Spaces</button>
+        <button class="btn sm" id="btn-export-md" title="导出当前 Muse 对话为 Markdown">${ICO.download} 导出</button>
+        <button class="btn sm" id="btn-refresh-cur-quota" title="同步当前账号额度">${ICO.zap} 额度</button>
+        <button class="icon-op" id="btn-muse-copy-url" title="复制当前页面链接">${ICO.link}</button>
+        <button class="icon-op" id="btn-reload-muse" title="刷新当前页面">${ICO.refresh}</button>
+      </div>
+      <div class="prompt-bar">
+        <span class="prompt-bar-label">${ICO.sparkles} 常用指令</span>
+        ${
+          isSplitViewActive()
+            ? `<button class="prompt-dual-toggle ${splitDualSend ? "active" : ""}" id="btn-toggle-split-dual" title="${bi("开启后点击常用指令或 Skill 将同时填入左右两个账号", "Send prompts/skills to both split panes")}">${ICO.columns} ${splitDualSend ? bi("双号同发", "Both Panes") : bi("仅左屏", "Left Only")}</button>`
+            : ""
+        }
+        <div class="prompt-pills">
+          ${quickPrompts
+            .map(
+              (qp) =>
+                `<button class="prompt-pill" data-run-prompt="${esc(qp.id)}" title="${esc(qp.content)}（点击填入，Shift+点击直接发送）">${esc(qp.label)}</button>`
+            )
+            .join("")}
+          <button class="prompt-pill manage" id="btn-manage-prompts" title="管理自定义常用指令">${ICO.plus} 管理</button>
+        </div>
+        <select class="select prompt-skill-select" id="quick-inject-skill">
+          <option value="">快捷注入 Skill…</option>
+          ${skillOptions}
+        </select>
+      </div>
+      ${(() => {
+        if (!isSplitViewActive() || !splitSecondaryAccountId) {
+          return `
+            <div class="stage-empty-simple" style="opacity:0.42;pointer-events:none">
+              <p>正在呈现「${esc(acc.alias)}」的独立 Muse 会话容器…</p>
+            </div>
+          `;
+        }
+        const secAcc = snapshot!.accounts.find((a) => a.id === splitSecondaryAccountId);
+        if (!secAcc) return "";
+        const secGrad = avatarGradientFor(secAcc.alias);
+        const secInitial = (secAcc.alias || "M").slice(0, 1).toUpperCase();
+        const pct = (Math.max(0.28, Math.min(0.72, splitRatio)) * 100).toFixed(2);
+        const otherOptions = snapshot!.accounts
+          .filter((a) => a.id !== acc.id)
+          .map(
+            (a) =>
+              `<option value="${esc(a.id)}" ${a.id === secAcc.id ? "selected" : ""}>${esc(a.alias)}</option>`
+          )
+          .join("");
+        return `
+          <div class="split-stage-shell" id="split-stage-shell">
+            <div class="split-header-bar" style="grid-template-columns:calc(${pct}% - 3px) 6px 1fr">
+              <div class="split-pane-head primary">
+                <div class="acc-avatar ${acc.avatarUrl ? "has-photo" : ""}" style="width:18px;height:18px;border-radius:5px;font-size:9.5px;${acc.avatarUrl ? "" : `background:${grad}`}">
+                  ${acc.avatarUrl ? `<img src="${esc(acc.avatarUrl)}" alt="" draggable="false" />` : esc(initial)}
+                </div>
+                <span class="split-pane-name">${esc(acc.alias)}</span>
+                <span class="split-pane-tag">${bi("左屏", "Left")}</span>
+              </div>
+              <div class="split-header-cap" data-split-drag="1" title="${bi("拖动调整左右比例 · 双击复位 50/50", "Drag to resize · Double-click to reset")}"></div>
+              <div class="split-pane-head secondary">
+                <div class="acc-avatar ${secAcc.avatarUrl ? "has-photo" : ""}" style="width:18px;height:18px;border-radius:5px;font-size:9.5px;${secAcc.avatarUrl ? "" : `background:${secGrad}`}">
+                  ${secAcc.avatarUrl ? `<img src="${esc(secAcc.avatarUrl)}" alt="" draggable="false" />` : esc(secInitial)}
+                </div>
+                <select class="split-pane-select" id="split-secondary-select" title="${bi("切换右侧分屏账号", "Switch right pane account")}">
+                  ${otherOptions}
+                </select>
+                <span class="split-pane-tag secondary">${bi("右屏", "Right")}</span>
+                <div class="spacer"></div>
+                <button class="icon-op" id="btn-split-swap" title="${bi("互换左右账号", "Swap left and right")}">${ICO.swap}</button>
+                <button class="icon-op" id="btn-split-close" title="${bi("退出分屏", "Exit Split View")}">${ICO.close}</button>
+              </div>
+            </div>
+            <div class="split-divider-track">
+              <div class="split-divider" id="split-divider" data-split-drag="1" style="left:calc(${pct}% - 3px)" title="${bi("拖动调整左右比例 · 双击复位 50/50", "Drag to resize · Double-click to reset")}"></div>
+            </div>
+          </div>
+        `;
+      })()}
+    </main>
+  `;
+}
+
+function renderGroupStage(): string {
+  const g = getActiveGroup();
+  const isEn = resolveLang(languagePref) === "en-US";
+  if (!g || !snapshot) {
+    const tplCards = GROUP_SCENARIO_TEMPLATES.map(
+      (tpl) => `
+        <button class="grp-tpl-card" data-empty-tpl="${esc(tpl.id)}">
+          <div class="grp-tpl-head">
+            <span class="grp-tpl-title">${esc(isEn ? tpl.nameEn : tpl.nameZh)}</span>
+            <span class="badge">${esc(isEn ? tpl.badgeEn : tpl.badgeZh)}</span>
+          </div>
+          <div class="grp-tpl-desc">${esc(isEn ? tpl.descEn : tpl.descZh)}</div>
+        </button>
+      `
+    ).join("");
+    return `
+      <main class="stage dotted">
+        <div class="stage-empty-simple" style="max-width:740px">
+          <div style="width:52px;height:52px;border-radius:15px;background:var(--primary-soft);color:var(--primary);display:flex;align-items:center;justify-content:center">${ICO.groups}</div>
+          <h2 style="font-size:19px;font-weight:750;color:var(--text-main)">${bi("创建一个 Muse 多号协作群聊", "Create a Multi-Agent Group Chat")}</h2>
+          <p style="max-width:520px;line-height:1.6">${bi("将多个独立隔离的 Muse 账号与 OpenAI 兼容 API / 本地 CLI Agent 拉入群聊，支持指挥官派活、评审流水线、多轮托管讨论与一键长图分享。", "Combine isolated Muse accounts with OpenAI-compatible APIs & local CLI agents in one room: Commander mode, review pipelines, multi-round discussions & shareable PNG cards.")}</p>
+          <div class="grp-tpl-grid">${tplCards}</div>
+          <button class="btn primary" id="btn-empty-group">${ICO.plus} ${bi("自定义创建群聊", "Create Custom Group")}</button>
+        </div>
+      </main>
+    `;
+  }
+
+  const membersList = g.members.map((m) => ({ key: m, name: resolveMemberName(m) }));
+  const isAllSelected = selectedGroupTargets.length === 0 && selectedAutoChannels.length === 0;
+  const hasMuseMember = g.members.some((m) => m.kind === "muse");
+  const hasGenerating = g.messages.some(
+    (m) => m.role === "assistant" && (m.status === "queued" || m.status === "sending" || m.status === "streaming")
+  );
+  const darkNow = isDarkThemeActive();
+  const pendingAttachments = getGroupAttachments(g.id);
+  const activeQuote = groupQuoteByGroup.get(g.id) || null;
+  const activeRounds = getGroupRounds(g.id);
+
+  const messagesHtml =
+    g.messages.length === 0
+      ? `
+        <div class="stage-empty-simple" style="max-width:660px">
+          <p style="margin-bottom:6px">${bi("在下方输入问题（支持粘贴/上传截图），可点名特定成员、使用「@Muse 自动选号」，或一键套用下方协作模板：", "Ask a question below (paste/drop images supported), @mention members, or apply a scenario template to this room:")}</p>
+          <div class="grp-tpl-grid compact">
+            ${GROUP_SCENARIO_TEMPLATES.map(
+              (tpl) => `
+                <button class="grp-tpl-card" data-apply-live-tpl="${esc(tpl.id)}">
+                  <div class="grp-tpl-head">
+                    <span class="grp-tpl-title">${esc(isEn ? tpl.nameEn : tpl.nameZh)}</span>
+                    <span class="badge">${esc(isEn ? tpl.badgeEn : tpl.badgeZh)}</span>
+                  </div>
+                  <div class="grp-tpl-desc">${esc(isEn ? tpl.descEn : tpl.descZh)}</div>
+                </button>
+              `
+            ).join("")}
+          </div>
+        </div>
+      `
+      : g.messages
+          .map((msg) => {
+            const statusText =
+              msg.status === "queued"
+                ? bi("排队中…", "Queued…")
+                : msg.status === "sending"
+                  ? bi("发送中…", "Sending…")
+                  : msg.status === "streaming"
+                    ? bi("生成中…", "Streaming…")
+                    : msg.status === "stopped"
+                      ? bi("已停止", "Stopped")
+                      : msg.status === "needs_auth"
+                        ? bi("待授权", "Needs Auth")
+                        : msg.status === "error"
+                          ? bi("失败", "Error")
+                          : "";
+            const statusBadgeCls =
+              msg.status === "error" || msg.status === "needs_auth"
+                ? "danger"
+                : msg.status === "stopped"
+                  ? "muted"
+                  : "warn";
+            const quoteHtml = msg.quote
+              ? `<div class="msg-quote-ref">
+                   <span class="msg-quote-who">${ICO.quote} ${bi("引用", "Replying to")} ${esc(msg.quote.senderName)}</span>
+                   <span class="msg-quote-snip">${esc(msg.quote.snippet)}</span>
+                 </div>`
+              : "";
+            const attsHtml =
+              Array.isArray(msg.attachments) && msg.attachments.length > 0
+                ? `<div class="msg-att-row">
+                    ${msg.attachments
+                      .map((att, idx) =>
+                        /^data:image\/(?:png|jpeg|jpg|webp|gif);base64,/i.test(att.dataUrl)
+                          ? `<button class="msg-att-thumb" data-preview-img-msg="${esc(msg.id)}" data-preview-img-idx="${idx}" title="${esc(att.name)}">
+                               <img src="${esc(att.dataUrl)}" alt="${esc(att.name)}" />
+                             </button>`
+                          : ""
+                      )
+                      .join("")}
+                   </div>`
+                : "";
+            const bodyHtml =
+              msg.role === "assistant"
+                ? msg.content
+                  ? `<div class="msg-body rich" data-no-i18n="1">${renderGroupRichMarkdown(msg.content, darkNow)}</div>`
+                  : `<div class="msg-body">${esc(msg.status === "streaming" ? bi("正在等待回复…", "Waiting for reply…") : msg.status === "stopped" ? bi("已手动停止生成", "Generation stopped") : "")}</div>`
+                : msg.content
+                  ? `<div class="msg-body" data-no-i18n="1">${esc(msg.content)}</div>`
+                  : "";
+            return `
+              <div class="msg-card ${msg.role}">
+                <div class="msg-head">
+                  <span>${esc(msg.senderName)}</span>
+                  ${msg.stageLabel ? `<span class="badge">${esc(msg.stageLabel)}</span>` : ""}
+                  ${msg.autoRoutedChannel ? `<span class="badge ok">${bi("自动选号", "Auto")}:${esc(msg.autoRoutedChannel)}</span>` : ""}
+                  ${statusText ? `<span class="badge ${statusBadgeCls}">${statusText}</span>` : ""}
+                </div>
+                ${quoteHtml}
+                ${bodyHtml}
+                ${attsHtml}
+                ${msg.error ? `<div class="msg-err">${esc(msg.error)}</div>` : ""}
+                ${
+                  msg.role === "assistant"
+                    ? `<div class="msg-foot">
+                        ${msg.content ? `<button class="btn xs ghost" data-quote-msg="${esc(msg.id)}">${ICO.quote} ${bi("引用追问", "Quote")}</button>` : ""}
+                        ${msg.content ? `<button class="btn xs ghost" data-pin-msg="${esc(msg.id)}">${ICO.pin} ${bi("沉淀上下文", "Pin")}</button>` : ""}
+                        ${
+                          msg.status === "error" || msg.status === "needs_auth" || msg.status === "stopped"
+                            ? `<button class="btn xs" data-retry-msg="${esc(msg.id)}">${ICO.refresh} ${bi("重试", "Retry")}</button>`
+                            : ""
+                        }
+                      </div>`
+                    : ""
+                }
+              </div>
+            `;
+          })
+          .join("");
+
+  return `
+    <main class="stage">
+      <div class="group-wrap">
+        <div class="subbar">
+          <span class="subbar-title">${esc(g.name)}</span>
+          <span class="badge muted">${g.members.length} ${bi("成员", "members")}</span>
+          <div class="spacer"></div>
+          ${
+            hasGenerating
+              ? `<button class="btn sm danger-btn" id="btn-group-stop">${ICO.stopSquare} ${bi("停止生成", "Stop")}</button>`
+              : ""
+          }
+          ${
+            g.messages.length > 0
+              ? `<button class="btn sm" id="btn-group-share-img" title="${bi(`一键生成高清分享长图 (${modKeyLabel()}⇧S)`, `Export shareable long image (${modKeyLabel()}Shift+S)`)}">${ICO.share} ${bi("分享长图", "Share PNG")}</button>`
+              : ""
+          }
+          <button class="btn sm" id="btn-group-knowledge">${ICO.book} ${bi("知识与技能", "Knowledge")} (${g.sharedSkills.filter((s) => s.enabled).length})</button>
+          <button class="btn sm" id="btn-group-pin-round">${ICO.pin} ${bi("沉淀本轮", "Pin Round")}</button>
+          <button class="btn sm" id="btn-group-new-topic">${ICO.sparkles} ${bi("新话题", "New Topic")}</button>
+        </div>
+
+        <div class="workflow-bar">
+          <span style="color:var(--text-sub);font-weight:550">${bi("协作模式", "Mode")}</span>
+          <div class="seg-group">
+            <button class="seg-btn ${g.workflowMode === "parallel" ? "active" : ""}" data-wf-mode="parallel">${bi("并行", "Parallel")}</button>
+            <button class="seg-btn ${g.workflowMode === "commander" ? "active" : ""}" data-wf-mode="commander">${bi("指挥官", "Commander")}</button>
+            <button class="seg-btn ${g.workflowMode === "review" ? "active" : ""}" data-wf-mode="review">${bi("评审流", "Review")}</button>
+            <button class="seg-btn ${g.workflowMode === "a2a_relay" ? "active" : ""}" data-wf-mode="a2a_relay">${bi("A2A接力", "A2A Relay")}</button>
+          </div>
+          ${
+            g.workflowMode === "a2a_relay"
+              ? `<span style="color:var(--text-sub)">${bi("接力上限", "Max Hops")}</span>
+                 <div class="seg-group">
+                   ${[1, 2, 3]
+                     .map(
+                       (h) =>
+                         `<button class="seg-btn ${g.maxRelayHops === h ? "active" : ""}" data-wf-hops="${h}">${h}${bi("跳", "x")}</button>`
+                     )
+                     .join("")}
+                 </div>`
+              : ""
+          }
+          <span class="hint-text">
+            ${
+              g.workflowMode === "commander"
+                ? bi("第1位指挥官拆解派活 → 专家并行执行 → 指挥官汇总拍板", "1st dispatches tasks → specialists run in parallel → 1st synthesizes")
+                : g.workflowMode === "review"
+                  ? bi("第1位出初稿 → 中间成员交叉评审 → 末位综合定稿", "1st drafts → middle review → last synthesizes")
+                  : g.workflowMode === "a2a_relay"
+                    ? bi("成员可在回复中 @其他成员 自动接力", "Members can @mention each other to relay")
+                    : bi("所有目标成员并行响应", "All target members reply in parallel")
+            }
+          </span>
+          <div class="spacer"></div>
+          <button class="btn xs ${groupIsolateMemory ? "primary" : ""}" id="btn-toggle-group-isolate" title="${t("groupIsolateMemTip", languagePref)}">
+            ${ICO.shield} ${t("groupIsolateMem", languagePref)}
+          </button>
+        </div>
+
+        <div class="chat-feed" id="chat-feed" data-group-id="${esc(g.id)}"><!--MUSE_CHAT_FEED_START-->${messagesHtml}<!--MUSE_CHAT_FEED_END--></div>
+
+        <div class="chat-composer" id="group-composer-drop">
+          <div class="chip-row">
+            <button class="chip ${isAllSelected ? "active" : ""}" id="chip-target-all">${bi("@全体成员", "@All")}</button>
+            ${
+              hasMuseMember
+                ? `<button class="chip ${selectedAutoChannels.includes("muse") ? "active" : ""}" data-auto-channel="muse">${ICO.zap} ${bi("@Muse 自动选号", "@Muse Auto")}</button>`
+                : ""
+            }
+            ${membersList
+              .map((m) => {
+                const active = selectedGroupTargets.some((t) => memberId(t) === memberId(m.key));
+                return `<button class="chip ${active ? "active" : ""}" data-toggle-target="${esc(memberId(m.key))}">@${esc(m.name)}</button>`;
+              })
+              .join("")}
+            <div class="spacer"></div>
+            ${
+              g.workflowMode !== "a2a_relay"
+                ? `<div class="rounds-picker" title="${bi("托管多轮自动讨论：专家将看到上一轮彼此观点并收敛结论", "Auto multi-round discussion: members critique prior replies and converge")}">
+                     <span class="rounds-label">${bi("托管轮数", "Rounds")}</span>
+                     <div class="seg-group">
+                       ${[1, 2, 3, 4, 5]
+                         .map(
+                           (n) =>
+                             `<button class="seg-btn ${activeRounds === n ? "active" : ""}" data-set-rounds="${n}">${n === 1 ? bi("单轮", "1x") : `${n}${bi("轮", "x")}`}</button>`
+                         )
+                         .join("")}
+                     </div>
+                   </div>`
+                : ""
+            }
+          </div>
+          ${
+            activeQuote
+              ? `<div class="composer-quote-chip">
+                   <span class="composer-quote-text">${ICO.quote} <strong>${esc(activeQuote.senderName)}</strong>：${esc(activeQuote.snippet)}</span>
+                   <button class="icon-op" id="btn-clear-quote" title="${bi("取消引用", "Clear quote")}">${ICO.close}</button>
+                 </div>`
+              : ""
+          }
+          ${
+            pendingAttachments.length > 0 || isGroupCompressingImages(g.id)
+              ? `<div class="composer-att-strip">
+                   ${pendingAttachments
+                     .map(
+                       (att) => `
+                         <div class="composer-att-item">
+                           <img src="${esc(att.dataUrl)}" alt="${esc(att.name)}" />
+                           <button class="composer-att-rm" data-rm-att="${esc(att.id)}" title="${bi("移除图片", "Remove image")}">×</button>
+                         </div>
+                       `
+                     )
+                     .join("")}
+                   ${
+                     isGroupCompressingImages(g.id)
+                       ? `<div class="composer-att-loading">${bi("图片压缩中…", "Compressing…")}</div>`
+                       : ""
+                   }
+                 </div>`
+              : ""
+          }
+          <div class="composer-box">
+            <input type="file" id="group-img-input" accept="image/png,image/jpeg,image/webp,image/gif" multiple style="display:none" />
+            <button class="btn sm ghost composer-img-btn" id="btn-group-pick-img" title="${bi("添加图片（也支持直接粘贴或拖拽截图）", "Attach images (paste or drag & drop supported)")}">${ICO.image}</button>
+            <textarea id="group-input" rows="2" placeholder="${bi("输入群聊问题（⌘/Ctrl + Enter 发送，支持粘贴截图、@成员名 或 @Muse）…", "Ask the group (⌘/Ctrl + Enter to send, paste screenshots, @member or @Muse)…")}">${esc(getGroupDraft(g.id))}</textarea>
+            ${
+              hasGenerating
+                ? `<button class="btn danger-btn" id="btn-group-stop-inline" style="height:36px;padding:0 12px">${ICO.stopSquare} ${bi("停止", "Stop")}</button>`
+                : ""
+            }
+            <button class="btn primary" id="btn-group-send" ${groupSendInFlightByGroup.has(g.id) || isGroupCompressingImages(g.id) ? "disabled" : ""} style="height:36px;padding:0 16px">${ICO.send} ${isGroupCompressingImages(g.id) ? bi("处理图片…", "Preparing…") : bi("发送", "Send")}</button>
+          </div>
+        </div>
+      </div>
+    </main>
+  `;
+}
+
+function renderSkillsPluginsStage(): string {
+  if (!snapshot) return `<main class="stage"></main>`;
+
+  if (skillsTab === "skills") {
+    const q = skillSearch.trim().toLowerCase();
+    const filtered = snapshot.skills.filter(
+      (s) =>
+        !q ||
+        s.name.toLowerCase().includes(q) ||
+        s.slug.toLowerCase().includes(q) ||
+        s.description.toLowerCase().includes(q) ||
+        s.category.toLowerCase().includes(q)
+    );
+
+    const presetChips = BUILTIN_SKILL_PRESETS.map((p, idx) => {
+      const exists = snapshot!.skills.some((s) => s.slug === p.slug);
+      return `<button class="btn xs" data-add-preset-skill="${idx}" ${exists ? "disabled" : ""}>${exists ? "✓" : "+"} ${esc(p.name)}</button>`;
+    }).join("");
+
+    const groupOpts = snapshot.groupChats
+      .map((g) => `<option value="${esc(g.id)}">${esc(g.name)}</option>`)
+      .join("");
+
+    const cards = filtered
+      .map(
+        (sk) => `
+          <div class="panel-card ${sk.enabled ? "" : "disabled-card"}">
+            <div class="panel-card-head">
+              <div>
+                <div class="panel-card-title">
+                  <span>${esc(sk.name)}</span>
+                  <span class="badge">/${esc(sk.slug)}</span>
+                  <span class="badge muted">${esc(sk.category)}</span>
+                  ${sk.pluginId ? `<span class="badge ok">插件附带</span>` : ""}
+                </div>
+                <div class="panel-card-desc">${esc(sk.description || "无说明")}</div>
+              </div>
+              <input type="checkbox" class="switch" data-toggle-skill="${esc(sk.id)}" ${sk.enabled ? "checked" : ""} />
+            </div>
+            <div class="skill-preview">${esc(sk.content)}</div>
+            <div class="card-actions">
+              <button class="btn xs primary" data-inject-skill="${esc(sk.id)}" title="填入当前 Muse 对话框">${ICO.send} 发给 Muse</button>
+              ${
+                snapshot!.groupChats.length > 0
+                  ? `<button class="btn xs" data-attach-skill-group="${esc(sk.id)}">${ICO.plus} 挂到群聊</button>`
+                  : ""
+              }
+              <div class="spacer"></div>
+              <button class="icon-op" data-export-skill="${esc(sk.id)}" title="导出 SKILL.md">${ICO.download}</button>
+              <button class="icon-op" data-edit-skill="${esc(sk.id)}" title="编辑">${ICO.edit}</button>
+              <button class="icon-op danger" data-delete-skill="${esc(sk.id)}" title="删除">${ICO.trash}</button>
+            </div>
+          </div>
+        `
+      )
+      .join("");
+
+    return `
+      <main class="stage">
+        <div class="subbar">
+          <span class="subbar-title">${ICO.book} Skill 技能库（兼容 SKILL.md）</span>
+          <div class="spacer"></div>
+          <input class="input" id="skill-search-input" style="width:220px;padding:5px 10px;font-size:12px" placeholder="搜索技能名 / slug / 分类…" value="${esc(skillSearch)}" />
+          ${
+            snapshot.groupChats.length > 0
+              ? `<select class="select" id="attach-target-group" style="width:155px;padding:5px 9px;font-size:12px">${groupOpts}</select>`
+              : ""
+          }
+        </div>
+        <div class="stage-body">
+          <div class="panel-card" style="margin-bottom:14px;padding:12px 14px">
+            <div class="field-row" style="flex-wrap:wrap">
+              <span style="font-weight:600;font-size:12.5px">内置预设：</span>
+              ${presetChips}
+              <div class="spacer"></div>
+              <span class="hint-text">目录：<code>${esc(snapshot.settings.skillsWatchDir || snapshot.skillsDir)}</code></span>
+            </div>
+          </div>
+          <div class="section-grid">${cards || `<div class="hint-text">没有匹配的技能。</div>`}</div>
+        </div>
+      </main>
+    `;
+  }
+
+  if (skillsTab === "sync_hub") {
+    const accounts = snapshot.accounts;
+    const defaultSource =
+      (capSourceAccountId && accounts.some((a) => a.id === capSourceAccountId)
+        ? capSourceAccountId
+        : snapshot.activeAccountId || accounts[0]?.id) || "";
+    const defaultTarget =
+      (capTargetAccountId && accounts.some((a) => a.id === capTargetAccountId)
+        ? capTargetAccountId
+        : accounts.find((a) => a.id !== defaultSource)?.id || accounts[0]?.id) || "";
+    const sourceOpts = accounts
+      .map((a) => `<option value="${esc(a.id)}" ${a.id === defaultSource ? "selected" : ""}>${esc(a.alias)}</option>`)
+      .join("");
+    const targetOpts = accounts
+      .map((a) => {
+        const unsynced = sharedCapabilities.filter((c) => !c.syncedAccountIds.includes(a.id)).length;
+        const suffix = sharedCapabilities.length > 0 ? ` (${bi(`待同步 ${unsynced}`, `${unsynced} pending`)})` : "";
+        return `<option value="${esc(a.id)}" ${a.id === defaultTarget ? "selected" : ""}>${esc(a.alias)}${suffix}</option>`;
+      })
+      .join("");
+
+    const unsyncedForTarget = sharedCapabilities.filter((c) => defaultTarget && !c.syncedAccountIds.includes(defaultTarget));
+
+    const capCards = sharedCapabilities
+      .map((c) => {
+        const isSyncedToTarget = Boolean(defaultTarget && c.syncedAccountIds.includes(defaultTarget));
+        const detailLine =
+          c.kind === "mcp"
+            ? [c.mcpTransport, c.mcpUrl, c.mcpCommand].filter(Boolean).join(" · ")
+            : (c.content || "").slice(0, 220);
+        return `
+          <div class="panel-card">
+            <div class="panel-card-head">
+              <div>
+                <div class="panel-card-title">
+                  <span class="badge ${c.kind === "mcp" ? "ok" : ""}">${c.kind === "mcp" ? "MCP" : "Skill"}</span>
+                  <span>${esc(c.name)}</span>
+                  <span class="badge muted">${bi("来源", "From")}: ${esc(c.sourceAccountAlias)}</span>
+                  ${isSyncedToTarget ? `<span class="badge ok">${t("capSyncedTag", languagePref)}</span>` : ""}
+                </div>
+                <div class="panel-card-desc">${esc(c.description || bi("无说明", "No description"))}</div>
+              </div>
+              <button class="icon-op danger" data-delete-cap="${esc(c.id)}" title="${t("capDelete", languagePref)}">${ICO.trash}</button>
+            </div>
+            ${detailLine ? `<div class="skill-preview">${esc(detailLine)}</div>` : ""}
+            <div class="card-actions">
+              <button class="btn xs primary" data-sync-one-cap="${esc(c.id)}" ${!defaultTarget ? "disabled" : ""}>${ICO.send} ${bi("同步到目标账号", "Sync to Target")}</button>
+              <div class="spacer"></div>
+              <span class="hint-text">${bi(`已同步 ${c.syncedAccountIds.length} 个号`, `Synced to ${c.syncedAccountIds.length}`)}</span>
+            </div>
+          </div>
+        `;
+      })
+      .join("");
+
+    return `
+      <main class="stage">
+        <div class="subbar">
+          <span class="subbar-title">${ICO.sync} ${t("capHubTitle", languagePref)}</span>
+          <div class="spacer"></div>
+          ${
+            accounts.length > 0 && sharedCapabilities.length > 0
+              ? `<span class="hint-text">${t("capSyncSelected", languagePref)}</span>
+                 <select class="select" id="cap-target-select" style="width:185px;padding:5px 9px;font-size:12px">${targetOpts}</select>
+                 <button class="btn sm primary" id="btn-cap-batch-sync" ${unsyncedForTarget.length === 0 ? "disabled" : ""}>${ICO.zap} ${t("capBatchSync", languagePref)} (${unsyncedForTarget.length})</button>`
+              : ""
+          }
+        </div>
+        <div class="stage-body">
+          <div class="panel-card" style="margin-bottom:14px;padding:14px 16px">
+            <div class="panel-card-desc" style="margin-bottom:10px">${t("capHubDesc", languagePref)}</div>
+            <div class="field-row" style="flex-wrap:wrap;gap:8px">
+              ${
+                accounts.length > 0
+                  ? `<select class="select" id="cap-source-select" style="width:160px;padding:5px 9px;font-size:12px">${sourceOpts}</select>`
+                  : ""
+              }
+              <button class="btn sm primary" id="btn-cap-send-audit" ${accounts.length === 0 ? "disabled" : ""}>${ICO.send} ${t("capStepAudit", languagePref)}</button>
+              <button class="btn sm" id="btn-cap-read-reply" ${accounts.length === 0 ? "disabled" : ""}>${ICO.download} ${t("capStepRead", languagePref)}</button>
+              <button class="btn sm" id="btn-cap-toggle-paste">${ICO.fileText} ${t("capStepPaste", languagePref)}</button>
+            </div>
+            ${
+              capPasteOpen
+                ? `<div style="margin-top:10px;display:flex;flex-direction:column;gap:8px">
+                    <textarea id="cap-paste-textarea" class="textarea mono" rows="5" placeholder="${bi("粘贴 Muse 返回的 JSON 代码块…", "Paste JSON code block returned by Muse…")}">${esc(capPasteText)}</textarea>
+                    <div class="field-row">
+                      <button class="btn sm primary" id="btn-cap-import-pasted">${ICO.plus} ${bi("解析并入库", "Parse & Import")}</button>
+                    </div>
+                  </div>`
+                : ""
+            }
+          </div>
+          <div class="section-grid">${capCards || `<div class="hint-text">${t("capEmpty", languagePref)}</div>`}</div>
+        </div>
+      </main>
+    `;
+  }
+
+  const pluginCards = snapshot.plugins
+    .map((pl) => {
+      const featureBadges = [
+        pl.builtin ? `<span class="badge">内置</span>` : `<span class="badge ok">自定义</span>`,
+        `<span class="badge muted">v${esc(pl.version)}</span>`,
+        pl.customCss ? `<span class="badge muted">CSS</span>` : "",
+        pl.slashCommands?.length ? `<span class="badge muted">${pl.slashCommands.length} Slash</span>` : "",
+        pl.webhooks?.length ? `<span class="badge muted">${pl.webhooks.length} Webhook</span>` : "",
+        pl.bundledSkills?.length ? `<span class="badge muted">${pl.bundledSkills.length} 技能</span>` : "",
+      ]
+        .filter(Boolean)
+        .join("");
+
+      const webhooksHtml =
+        pl.enabled && pl.webhooks?.length
+          ? `<div style="display:flex;flex-direction:column;gap:6px;padding-top:8px;border-top:1px dashed var(--border)">
+              ${pl.webhooks
+                .map(
+                  (wh) => `
+                <div class="field-row">
+                  <input class="input" data-wh-plugin-id="${esc(pl.id)}" data-wh-id="${esc(wh.id)}" placeholder="输入参数传递给 ${esc(wh.name)}…" style="padding:5px 9px;font-size:12px" />
+                  <button class="btn xs primary" data-run-wh-plugin="${esc(pl.id)}" data-run-wh-id="${esc(wh.id)}">${ICO.play} ${esc(wh.name)}</button>
+                </div>`
+                )
+                .join("")}
+            </div>`
+          : "";
+
+      return `
+        <div class="panel-card ${pl.enabled ? "" : "disabled-card"}">
+          <div class="panel-card-head">
+            <div>
+              <div class="panel-card-title">
+                <span>${esc(pl.name)}</span>
+                ${featureBadges}
+              </div>
+              <div class="panel-card-desc">${esc(pl.description)}</div>
+            </div>
+            <input type="checkbox" class="switch" data-toggle-plugin="${esc(pl.id)}" ${pl.enabled ? "checked" : ""} />
+          </div>
+          ${webhooksHtml}
+          <div class="card-actions">
+            ${
+              pl.id === "builtin-auto-approve" ||
+              pl.id === "builtin-custom-theme-css" ||
+              pl.id === "builtin-quota-keepalive" ||
+              !pl.builtin
+                ? `<button class="btn xs" data-config-plugin="${esc(pl.id)}">${ICO.sliders} 配置</button>`
+                : ""
+            }
+            <div class="spacer"></div>
+            <button class="icon-op" data-export-plugin="${esc(pl.id)}" title="导出插件 JSON">${ICO.download}</button>
+            ${!pl.builtin ? `<button class="icon-op danger" data-delete-plugin="${esc(pl.id)}" title="卸载插件">${ICO.trash}</button>` : ""}
+          </div>
+        </div>
+      `;
+    })
+    .join("");
+
+  return `
+    <main class="stage">
+      <div class="subbar">
+        <span class="subbar-title">${ICO.puzzle} Muse 插件管理</span>
+        <div class="spacer"></div>
+        <button class="btn sm primary" id="btn-top-install-plugin">${ICO.plus} 安装自定义插件</button>
+      </div>
+      <div class="stage-body">
+        <div class="section-grid">${pluginCards}</div>
+      </div>
+    </main>
+  `;
+}
+
+const MUSE_CODE_PRESETS: Array<{
+  preset: MuseCodePresetKind;
+  labelZh: string;
+  labelEn: string;
+  defaultName: string;
+  baseUrl: string;
+  authMode: MuseCodeAuthMode;
+  defaultModel: string;
+  hintZh: string;
+  hintEn: string;
+}> = [
+  {
+    preset: "magpie",
+    labelZh: "本地 Magpie",
+    labelEn: "Local Magpie",
+    defaultName: "Magpie 本地网关",
+    baseUrl: "http://127.0.0.1:3425/v1",
+    authMode: "none",
+    defaultModel: "",
+    hintZh: "零配置对接本地 Magpie 订阅池（auth: none）",
+    hintEn: "Zero-config local Magpie gateway (auth: none)",
+  },
+  {
+    preset: "openrouter",
+    labelZh: "OpenRouter",
+    labelEn: "OpenRouter",
+    defaultName: "OpenRouter",
+    baseUrl: "https://openrouter.ai/api/v1",
+    authMode: "bearer",
+    defaultModel: "google/gemini-2.5-pro",
+    hintZh: "一个 Key 切换 Gemini / GPT / Claude / DeepSeek",
+    hintEn: "One key for Gemini / GPT / Claude / DeepSeek",
+  },
+  {
+    preset: "gemini",
+    labelZh: "Gemini 兼容接口",
+    labelEn: "Gemini OpenAI-Compat",
+    defaultName: "Google Gemini",
+    baseUrl: "https://generativelanguage.googleapis.com/v1beta/openai",
+    authMode: "bearer",
+    defaultModel: "gemini-2.5-pro",
+    hintZh: "直连 Google AI Studio OpenAI 兼容端点",
+    hintEn: "Direct Google AI Studio OpenAI-compatible endpoint",
+  },
+  {
+    preset: "openai",
+    labelZh: "OpenAI / GPT",
+    labelEn: "OpenAI / GPT",
+    defaultName: "OpenAI",
+    baseUrl: "https://api.openai.com/v1",
+    authMode: "bearer",
+    defaultModel: "gpt-4.1",
+    hintZh: "直连 OpenAI 官方 API 额度",
+    hintEn: "Direct OpenAI API endpoint",
+  },
+  {
+    preset: "claude",
+    labelZh: "Claude (兼容网关)",
+    labelEn: "Claude (Compat Gateway)",
+    defaultName: "Claude (OpenRouter)",
+    baseUrl: "https://openrouter.ai/api/v1",
+    authMode: "bearer",
+    defaultModel: "anthropic/claude-sonnet-4",
+    hintZh: "Muse Code 仅支持 OpenAI 兼容协议：请填写 OpenRouter、本地 Magpie 或支持协议转换的中转站地址（不可直连 api.anthropic.com）",
+    hintEn: "Muse Code requires OpenAI-compatible endpoints: use OpenRouter, local Magpie, or a compatible relay (direct api.anthropic.com is unsupported)",
+  },
+  {
+    preset: "deepseek",
+    labelZh: "DeepSeek",
+    labelEn: "DeepSeek",
+    defaultName: "DeepSeek",
+    baseUrl: "https://api.deepseek.com/v1",
+    authMode: "bearer",
+    defaultModel: "deepseek-chat",
+    hintZh: "直连 DeepSeek 官方 API",
+    hintEn: "Direct DeepSeek API endpoint",
+  },
+  {
+    preset: "custom",
+    labelZh: "自定义中转 / 本地",
+    labelEn: "Custom Relay / Local",
+    defaultName: "自定义 API",
+    baseUrl: "",
+    authMode: "bearer",
+    defaultModel: "",
+    hintZh: "任意 OpenAI 兼容中转站、CLIProxyAPI 或 Ollama",
+    hintEn: "Any OpenAI-compatible relay, CLIProxyAPI, or Ollama",
+  },
+];
+
+function openMuseCodeProviderModal(
+  presetOrRec?: MuseCodePresetKind | MuseCodeProviderRecord
+): void {
+  if (presetOrRec && typeof presetOrRec === "object") {
+    void openModal({
+      kind: "muse_code_provider",
+      editingId: presetOrRec.id,
+      preset: presetOrRec.preset,
+      name: presetOrRec.name,
+      baseUrl: presetOrRec.baseUrl,
+      apiKey: presetOrRec.apiKey || "",
+      model: presetOrRec.model || "",
+      authMode: presetOrRec.authMode || "bearer",
+      testing: false,
+      testResult: null,
+      availableModels: presetOrRec.availableModels || [],
+    });
+    return;
+  }
+  const p = MUSE_CODE_PRESETS.find((x) => x.preset === (presetOrRec || "openrouter")) || MUSE_CODE_PRESETS[1];
+  void openModal({
+    kind: "muse_code_provider",
+    editingId: null,
+    preset: p.preset,
+    name: p.defaultName,
+    baseUrl: p.baseUrl,
+    apiKey: "",
+    model: p.defaultModel,
+    authMode: p.authMode,
+    testing: false,
+    testResult: null,
+    availableModels: [],
+  });
+}
+
+function maskSecretInline(secret: string): string {
+  const s = secret.trim();
+  if (!s) return "";
+  if (s.length <= 8) return "••••";
+  return `${s.slice(0, 4)}••••${s.slice(-4)}`;
+}
+
+function renderSubViewNotice(): string {
+  if (localToast) {
+    return `<div class="notice-bar ${localToast.isError ? "error" : ""}" style="margin:0">
+      <span class="notice-bar-text">${esc(localToast.text)}</span>
+      <button class="notice-bar-close" id="btn-dismiss-notice" title="${bi("关闭提示", "Dismiss")}">${ICO.close}</button>
+    </div>`;
+  }
+  if (snapshot?.notice && snapshot.notice !== dismissedSnapshotNotice) {
+    return `<div class="notice-bar" style="margin:0">
+      <span class="notice-bar-text">${esc(snapshot.notice)}</span>
+      <button class="notice-bar-close" id="btn-dismiss-notice" title="${bi("关闭提示", "Dismiss")}">${ICO.close}</button>
+    </div>`;
+  }
+  return "";
+}
+
+function renderMuseCodeStage(): string {
+  if (!snapshot) return `<main class="stage"></main>`;
+  const providers = snapshot.museCodeProviders || [];
+  const st = snapshot.museCodeStatus;
+  const isWin = snapshot.platform === "win32";
+  const installCmd = isWin
+    ? "irm https://dev.meta.ai/install.ps1 | iex"
+    : "curl -fsSL https://dev.meta.ai/install.sh | bash";
+  const isOfficialActive = !st?.currentBaseUrl || st.activeProviderId === "official";
+  const activeProv = providers.find((p) => p.id === st?.activeProviderId) || null;
+  const noticeHtml = renderSubViewNotice();
+
+  const presetCards = MUSE_CODE_PRESETS.map(
+    (p) => `
+      <button class="mc-preset-card" data-mc-preset="${esc(p.preset)}" title="${esc(bi(p.hintZh, p.hintEn))}">
+        <div class="mc-preset-top">
+          <span class="mc-preset-name">${esc(bi(p.labelZh, p.labelEn))}</span>
+          <span class="mc-preset-add">${ICO.plus}</span>
+        </div>
+        <div class="mc-preset-desc">${esc(bi(p.hintZh, p.hintEn))}</div>
+      </button>
+    `
+  ).join("");
+
+  const officialCard = `
+    <div class="card mc-prov-card ${isOfficialActive ? "is-active" : ""}">
+      <div class="row" style="justify-content:space-between;align-items:flex-start;gap:8px">
+        <div style="min-width:0">
+          <div style="font-weight:750;font-size:14px">${bi("Meta 官方默认", "Meta Official Default")}</div>
+          <div class="hint-text" style="margin-top:3px;line-height:1.45">${bi("使用 Meta 官方 OAuth 登录与原生额度，不走第三方接口", "Uses native Meta OAuth login & built-in quota without third-party endpoints")}</div>
+        </div>
+        ${
+          isOfficialActive
+            ? `<span class="pill ok">${bi("当前生效", "Active")}</span>`
+            : `<span class="pill">${bi("官方", "Official")}</span>`
+        }
+      </div>
+      <div class="row" style="margin-top:auto;padding-top:12px;gap:8px;flex-wrap:wrap">
+        <button class="btn sm ${isOfficialActive ? "" : "primary"}" data-mc-apply="official" ${isOfficialActive ? "disabled" : ""}>
+          ${isOfficialActive ? bi("✓ 当前正在使用", "✓ Active") : bi("切回官方默认", "Switch to Official")}
+        </button>
+      </div>
+    </div>
+  `;
+
+  const providerCards = providers
+    .map((p) => {
+      const active = st?.activeProviderId === p.id;
+      const presetMeta = MUSE_CODE_PRESETS.find((x) => x.preset === p.preset);
+      const authLabel =
+        p.authMode === "none"
+          ? bi("无鉴权 (none)", "No Auth (none)")
+          : p.apiKey.trim()
+            ? `Bearer ${maskSecretInline(p.apiKey)}`
+            : bi("环境变量 META_API_KEY", "Env META_API_KEY");
+      return `
+        <div class="card mc-prov-card ${active ? "is-active" : ""}">
+          <div class="row" style="justify-content:space-between;align-items:flex-start;gap:8px">
+            <div style="min-width:0">
+              <div class="row" style="gap:6px;flex-wrap:wrap">
+                <span style="font-weight:750;font-size:14px">${esc(p.name)}</span>
+                ${presetMeta ? `<span class="pill">${esc(bi(presetMeta.labelZh, presetMeta.labelEn))}</span>` : ""}
+                ${p.lastLatencyMs ? `<span class="pill ok">${p.lastLatencyMs}ms</span>` : ""}
+              </div>
+              <div class="hint-text" style="margin-top:4px;word-break:break-all;font-family:var(--mono);font-size:11.5px">${esc(p.baseUrl)}</div>
+            </div>
+            ${active ? `<span class="pill ok">${bi("当前生效", "Active")}</span>` : ""}
+          </div>
+          <div class="row" style="margin-top:8px;gap:12px;flex-wrap:wrap;font-size:12px;color:var(--text-2)">
+            <span><strong>${bi("模型：", "Model: ")}</strong>${esc(p.model || bi("跟随服务端默认", "Server default"))}</span>
+            <span><strong>${bi("鉴权：", "Auth: ")}</strong>${esc(authLabel)}</span>
+          </div>
+          <div class="row" style="margin-top:auto;padding-top:12px;gap:6px;flex-wrap:wrap">
+            <button class="btn sm ${active ? "" : "primary"}" data-mc-apply="${esc(p.id)}" ${active ? "disabled" : ""}>
+              ${active ? bi("✓ 当前正在使用", "✓ Active") : bi("立即启用", "Activate")}
+            </button>
+            <button class="btn sm" data-mc-test="${esc(p.id)}">${ICO.zap} ${bi("测速/拉模型", "Test & Fetch")}</button>
+            <button class="btn sm" data-mc-sync-group="${esc(p.id)}" title="${bi("一键同步到群聊室外部 Agent，可在群里直接 @ 它", "Sync to Group Chat external agents")}">${ICO.groups} ${bi("同步到群聊", "Add to Group")}</button>
+            <button class="btn sm" data-mc-edit="${esc(p.id)}">${bi("编辑", "Edit")}</button>
+            <button class="btn sm danger" data-mc-del="${esc(p.id)}">${bi("删除", "Delete")}</button>
+          </div>
+        </div>
+      `;
+    })
+    .join("");
+
+  const activeNameLabel = isOfficialActive
+    ? bi("Meta 官方默认", "Meta Official")
+    : `${activeProv ? activeProv.name : st?.currentBaseUrl || "Custom"}${st?.currentModel ? ` · ${st.currentModel}` : ""}`;
+
+  const onboardingStrip =
+    providers.length === 0
+      ? `
+        <div class="mc-intro-box">
+          <div class="mc-intro-what">
+            <span class="pill" style="background:var(--panel-bg);border-color:var(--primary-soft-border);color:var(--primary)">${bi("功能说明", "What is this?")}</span>
+            <p>${bi(
+              "<strong>让你的 Muse 接入任何第三方模型。</strong>Muse Code 默认只走 Meta 官方模型；在这里一键接入你自己的 <strong>Gemini / Claude / GPT / DeepSeek / OpenRouter 或本地网关</strong>，点击即热切生效（Key 不落盘、免重启终端），还能一键同步到「群聊室」协作。",
+              "<strong>Connect your Muse to any third-party model.</strong> Muse Code defaults to Meta's built-in model — plug in your own <strong>Gemini, Claude, GPT, DeepSeek, OpenRouter, or local gateway</strong> in one click, hot-switch live with keys kept off disk, and sync into Group Chat."
+            )}</p>
+          </div>
+          <div class="mc-guide">
+            <div class="mc-guide-step ${st?.cliInstalled ? "done" : ""}">
+              <span class="mc-step-num">${st?.cliInstalled ? "✓" : "1"}</span>
+              <div>
+                <strong>${bi("安装 Muse Code CLI", "Install Muse Code CLI")}</strong>
+                <span>${st?.cliInstalled ? bi("已检测到本机 CLI，可直接切换模型", "CLI detected and ready") : bi("还没装？点下方「复制安装命令」到终端执行", "Click Copy Install Cmd below and run in terminal")}</span>
+              </div>
+            </div>
+            <div class="mc-guide-step">
+              <span class="mc-step-num">2</span>
+              <div>
+                <strong>${bi("选一个预设填入 API Key", "Pick a Preset & Add Key")}</strong>
+                <span>${bi("支持 Gemini / OpenAI / Claude 网关 / DeepSeek / 本地 Magpie", "Works with Gemini, OpenAI, Claude gateways, DeepSeek & Magpie")}</span>
+              </div>
+            </div>
+            <div class="mc-guide-step">
+              <span class="mc-step-num">3</span>
+              <div>
+                <strong>${bi("点「立即启用」热切生效", "Click Activate to Hot-Switch")}</strong>
+                <span>${bi("终端里直接跑 muse 立即用新模型，无需重启或改环境变量", "Run muse in terminal immediately — no restarts or env edits")}</span>
+              </div>
+            </div>
+          </div>
+        </div>
+      `
+      : "";
+
+  return `
+    <main class="stage">
+      <div class="stage-body">
+        <div class="centered-canvas">
+          <div class="canvas-header">
+            <div>
+              <h1>${ICO.terminal} Muse Code · ${bi("终端编程模型热切", "CLI Model Switcher")}</h1>
+              <p class="hint-text" style="margin:4px 0 0">${bi("让你的 Muse（Muse Code）一键接入任何第三方模型与本地网关，自动保留 MCP 配置，明文 Key 不落盘。", "Connect your Muse (Muse Code) to any third-party model or local gateway in one click while keeping MCP settings safe and API keys off disk.")}</p>
+            </div>
+            <div class="row" style="gap:8px;flex-shrink:0">
+              <button class="btn sm" id="btn-mc-refresh">${ICO.refresh} ${bi("刷新", "Refresh")}</button>
+              <button class="btn sm primary" id="btn-mc-add">${ICO.plus} ${bi("新增供应商", "Add Provider")}</button>
+            </div>
+          </div>
+
+          ${noticeHtml}
+          ${onboardingStrip}
+
+          <div class="mc-status-grid">
+            <div class="card mc-status-card">
+              <div class="mc-status-head">
+                <span class="mc-status-label">${bi("当前生效配置", "Active Configuration")}</span>
+                <span class="pill ${st?.cliInstalled ? "ok" : ""}">
+                  ${st?.cliInstalled ? bi("✓ CLI 已安装", "✓ CLI Installed") : bi("未检测到 muse CLI", "CLI Not Installed")}
+                </span>
+              </div>
+              <div class="mc-status-value">${esc(activeNameLabel)}</div>
+              <div class="hint-text mc-mono-line" title="${esc(st?.settingsPath || "~/.config/muse/settings.json")}">
+                ${esc(st?.settingsPath || "~/.config/muse/settings.json")}
+              </div>
+              <div class="row" style="margin-top:auto;padding-top:10px;gap:6px;flex-wrap:wrap">
+                ${
+                  !st?.cliInstalled
+                    ? `<button class="btn xs primary" id="btn-mc-copy-install" data-install-cmd="${esc(installCmd)}">${ICO.terminal} ${bi("复制安装命令", "Copy Install Cmd")}</button>`
+                    : ""
+                }
+                <button class="btn xs" id="btn-mc-open-file">${ICO.folder} ${bi("查看配置文件", "Reveal File")}</button>
+                ${
+                  st?.hasBackup
+                    ? `<button class="btn xs" id="btn-mc-restore-bak">${ICO.refresh} ${bi("还原备份", "Restore Backup")}</button>`
+                    : ""
+                }
+                ${
+                  !isOfficialActive
+                    ? `<button class="btn xs" data-mc-apply="official">${bi("恢复官方默认", "Reset Official")}</button>`
+                    : ""
+                }
+              </div>
+            </div>
+
+            <div class="card mc-status-card">
+              <div class="mc-status-head">
+                <span class="mc-status-label">${bi("本机热切代理", "Local Hot-Switch Proxy")}</span>
+                <span class="pill ${st?.proxy?.running ? "ok" : ""}">
+                  ${
+                    st?.proxy?.enabled
+                      ? st.proxy.running
+                        ? bi("● 运行中", "● Running")
+                        : bi("启动中…", "Starting…")
+                      : bi("直连模式", "Direct Mode")
+                  }
+                </span>
+              </div>
+              <div class="mc-status-value" style="font-family:var(--mono);font-size:13.5px">
+                ${st?.proxy?.enabled ? esc(st.proxy.baseUrl || "http://127.0.0.1:18421/v1") : bi("已关闭（API Key 写入配置文件）", "Off (Writes key to settings.json)")}
+              </div>
+              <div class="hint-text" style="font-size:12px;line-height:1.45">
+                ${bi(
+                  "推荐开启：明文 API Key 不落盘、切模型免重启终端，并自动统计精确 Token。",
+                  "Recommended: keeps API keys off disk, hot-switches without terminal restarts, and tracks exact tokens."
+                )}
+                ${st?.proxy?.requestsHandled ? ` · ${bi("已转发", "Forwarded")} ${st.proxy.requestsHandled} ${bi("次", "reqs")}` : ""}
+                ${st?.proxy?.lastError ? `<div style="color:var(--danger);margin-top:4px">${esc(st.proxy.lastError)}</div>` : ""}
+              </div>
+              <div class="row" style="margin-top:auto;padding-top:10px;gap:6px;flex-wrap:wrap">
+                <button class="btn xs ${st?.proxy?.enabled ? "" : "primary"}" id="btn-mc-toggle-proxy">
+                  ${st?.proxy?.enabled ? bi("切回直连模式", "Switch to Direct") : bi("开启热切代理", "Enable Proxy")}
+                </button>
+                <button class="btn xs" id="btn-mc-open-usage">${ICO.chart} ${bi("查看用量统计", "Usage Stats")}</button>
+              </div>
+            </div>
+          </div>
+
+          <div class="mc-block">
+            <div class="mc-block-head">
+              <h2>${bi("我的供应商", "My Providers")}</h2>
+              <span class="pill">${providers.length + 1} ${bi("个可用", "available")}</span>
+            </div>
+            <div class="section-grid">
+              ${officialCard}
+              ${
+                providers.length > 0
+                  ? providerCards
+                  : `<button class="mc-empty-add-card" data-mc-preset="openrouter">
+                      ${ICO.plus}
+                      <strong>${bi("添加你的第一个第三方供应商", "Add Your First Custom Provider")}</strong>
+                      <span>${bi("支持 OpenRouter、Gemini、OpenAI、Claude 兼容网关、DeepSeek 或本地 Magpie", "Connect OpenRouter, Gemini, OpenAI, Claude gateways, DeepSeek, or local Magpie")}</span>
+                    </button>`
+              }
+            </div>
+          </div>
+
+          <div class="mc-block">
+            <div class="mc-block-head">
+              <h2>${bi("一键添加常用预设", "Quick-Add Presets")}</h2>
+              <span class="hint-text" style="font-size:12px">${bi("点击任意平台自动填好接口地址与默认模型", "Click any provider to pre-fill endpoint & model")}</span>
+            </div>
+            <div class="mc-preset-grid">${presetCards}</div>
+          </div>
+        </div>
+      </div>
+    </main>
+  `;
+}
+
+function renderUsageStage(): string {
+  if (!snapshot) return `<main class="stage"></main>`;
+  const summary = aggregateUsageLedger(snapshot.usageLedger, usageRange);
+  const accMap = new Map(snapshot.accounts.map((a) => [a.id, a]));
+  const noticeHtml = renderSubViewNotice();
+
+  const ranges: Array<{ id: UsageRange; zh: string; en: string }> = [
+    { id: "today", zh: "今日", en: "Today" },
+    { id: "7d", zh: "近 7 天", en: "7 Days" },
+    { id: "30d", zh: "近 30 天", en: "30 Days" },
+    { id: "all", zh: "全部累计", en: "All Time" },
+  ];
+  const rangeBtns = ranges
+    .map(
+      (r) =>
+        `<button class="btn xs ${usageRange === r.id ? "primary" : ""}" data-usage-range="${r.id}">${bi(r.zh, r.en)}</button>`
+    )
+    .join("");
+
+  const maxDailyTok = Math.max(
+    1,
+    ...summary.dailySeries.map((d) => d.museEstimatedTokens + d.byokTokens)
+  );
+  const seriesBars =
+    summary.dailySeries.length > 0
+      ? summary.dailySeries
+          .slice(-14)
+          .map((d) => {
+            const total = d.museEstimatedTokens + d.byokTokens;
+            const byokH = Math.round((d.byokTokens / maxDailyTok) * 76);
+            const museH = Math.round((d.museEstimatedTokens / maxDailyTok) * 76);
+            const shortDate = d.date.slice(5);
+            return `
+              <div style="display:flex;flex-direction:column;align-items:center;gap:4px;flex:1;min-width:26px" title="${esc(d.date)} · BYOK: ${formatCompactTokens(d.byokTokens)} · Muse ≈ ${formatCompactTokens(d.museEstimatedTokens)}">
+                <div style="height:80px;display:flex;flex-direction:column;justify-content:flex-end;width:100%;max-width:26px;gap:1px">
+                  ${byokH > 0 ? `<div style="height:${Math.max(3, byokH)}px;background:var(--accent);border-radius:3px 3px 0 0"></div>` : ""}
+                  ${museH > 0 ? `<div style="height:${Math.max(3, museH)}px;background:rgba(16,185,129,0.75);border-radius:${byokH > 0 ? "0 0 3px 3px" : "3px"}"></div>` : ""}
+                  ${total === 0 ? `<div style="height:2px;background:var(--border);border-radius:2px"></div>` : ""}
+                </div>
+                <span style="font-size:10px;color:var(--text-muted);font-family:var(--mono)">${esc(shortDate)}</span>
+              </div>
+            `;
+          })
+          .join("")
+      : `<div class="hint-text" style="padding:18px 0;text-align:center">${bi("当前时间范围内暂无用量记录", "No usage recorded in this period yet")}</div>`;
+
+  const museRowsHtml =
+    summary.museRows.length > 0
+      ? summary.museRows
+          .map((row) => {
+            const acc = accMap.get(row.accountId);
+            const curQuota = acc?.quotaDetail?.planValue || acc?.quotaText || "";
+            const usedPct = acc?.quotaDetail?.planUsedPercent ?? null;
+            return `
+              <div class="row" style="justify-content:space-between;align-items:center;padding:10px 0;border-bottom:1px solid var(--border);gap:12px;flex-wrap:wrap">
+                <div style="min-width:160px;flex:1">
+                  <div style="font-weight:650;font-size:13.5px">${esc(acc?.alias || row.alias)}</div>
+                  <div class="hint-text" style="font-size:11.5px;margin-top:2px">
+                    ${curQuota ? `${bi("当前额度：", "Quota: ")}${esc(curQuota)}` : bi("站内账号", "Muse Account")}
+                    ${usedPct !== null ? ` (${usedPct}%)` : ""}
+                  </div>
+                </div>
+                <div class="row" style="gap:16px;align-items:center;flex-wrap:wrap;font-size:12.5px">
+                  <div style="text-align:right">
+                    <div class="hint-text" style="font-size:11px">${bi("额度增量", "Quota Δ")}</div>
+                    <strong style="font-family:var(--mono)">${row.quotaDeltaPercent > 0 ? `+${row.quotaDeltaPercent}%` : "0%"}</strong>
+                  </div>
+                  <div style="text-align:right">
+                    <div class="hint-text" style="font-size:11px">${bi("对话轮次", "Turns")}</div>
+                    <strong style="font-family:var(--mono)">${row.turns}</strong>
+                  </div>
+                  <div style="text-align:right;min-width:120px">
+                    <div class="hint-text" style="font-size:11px">${bi("估算 Token（输入/输出）", "Est. Tokens (In/Out)")}</div>
+                    <strong style="font-family:var(--mono)">≈ ${formatCompactTokens(row.estimatedTotalTokens)}</strong>
+                    <span class="hint-text" style="font-family:var(--mono);font-size:11px"> (${formatCompactTokens(row.estimatedInputTokens)}/${formatCompactTokens(row.estimatedOutputTokens)})</span>
+                  </div>
+                </div>
+              </div>
+            `;
+          })
+          .join("")
+      : `<div class="hint-text" style="padding:14px 0">${bi("暂无 Muse 站内用量记录。在工作台对话、群聊室或额度变化时会自动记录。", "No Muse account usage recorded yet. Chatting, group turns, and quota updates are tracked automatically.")}</div>`;
+
+  const byokRowsHtml =
+    summary.byokRows.length > 0
+      ? summary.byokRows
+          .map((row) => {
+            const accBadge =
+              row.exactRequests === row.requests
+                ? `<span class="pill ok">${bi("精确", "Exact")}</span>`
+                : row.exactRequests > 0
+                  ? `<span class="pill">${bi("混合", "Mixed")}</span>`
+                  : `<span class="pill">${bi("估算", "Est.")}</span>`;
+            const srcBadge =
+              row.source === "muse_code"
+                ? `<span class="pill">Muse Code</span>`
+                : `<span class="pill">${bi("群聊室", "Group Chat")}</span>`;
+            return `
+              <div class="row" style="justify-content:space-between;align-items:center;padding:10px 0;border-bottom:1px solid var(--border);gap:12px;flex-wrap:wrap">
+                <div style="min-width:180px;flex:1">
+                  <div class="row" style="gap:6px;align-items:center;flex-wrap:wrap">
+                    <strong style="font-size:13.5px">${esc(row.providerName)}</strong>
+                    ${srcBadge}
+                    ${accBadge}
+                  </div>
+                  <div class="hint-text" style="font-family:var(--mono);font-size:11.5px;margin-top:2px">${esc(row.model)}</div>
+                </div>
+                <div class="row" style="gap:16px;align-items:center;flex-wrap:wrap;font-size:12.5px">
+                  <div style="text-align:right">
+                    <div class="hint-text" style="font-size:11px">${bi("请求数", "Requests")}</div>
+                    <strong style="font-family:var(--mono)">${row.requests}</strong>
+                  </div>
+                  <div style="text-align:right">
+                    <div class="hint-text" style="font-size:11px">${bi("输入 / 输出", "In / Out")}</div>
+                    <span style="font-family:var(--mono)">${formatCompactTokens(row.inputTokens)} / ${formatCompactTokens(row.outputTokens)}</span>
+                  </div>
+                  <div style="text-align:right;min-width:78px">
+                    <div class="hint-text" style="font-size:11px">${bi("总 Token", "Total")}</div>
+                    <strong style="font-family:var(--mono);color:var(--accent)">${formatCompactTokens(row.totalTokens)}</strong>
+                  </div>
+                </div>
+              </div>
+            `;
+          })
+          .join("")
+      : `<div class="hint-text" style="padding:14px 0">${bi("暂无站外 BYOK 用量记录。开启 Muse Code 本机回环代理或在群聊室调用外部 API 后会自动统计精确 Token。", "No external BYOK usage yet. Enable the Muse Code loopback proxy or use Group Chat API agents to track exact tokens.")}</div>`;
+
+  return `
+    <main class="stage">
+      <div class="stage-body">
+        <div class="centered-canvas">
+          <div class="canvas-header">
+            <div>
+              <h1>${ICO.chart} ${bi("用量统计看板", "Usage & Token Analytics")}</h1>
+              <p class="hint-text" style="margin:4px 0 0">${bi("一屏掌握所有 Muse 账号的额度消耗与对话轮次，以及 Muse Code / 群聊室调用第三方 API 的精确 Token 用量。", "Monitor per-account Muse quota & conversation turns alongside exact external API token usage from Muse Code and Group Chat.")}</p>
+            </div>
+          </div>
+
+          <div class="usage-toolbar">
+            <div class="usage-range-seg">${rangeBtns}</div>
+            <div class="row" style="gap:6px;flex-wrap:wrap">
+              <button class="btn xs" id="btn-usage-copy-csv">${ICO.download} ${bi("复制 CSV", "Copy CSV")}</button>
+              <button class="btn xs" id="btn-usage-copy-json">${ICO.copy} ${bi("复制 JSON", "Copy JSON")}</button>
+              <button class="btn xs danger" id="btn-usage-reset">${bi("清空统计", "Reset")}</button>
+            </div>
+          </div>
+
+          ${noticeHtml}
+
+          <div class="section-grid" style="grid-template-columns:repeat(auto-fit,minmax(200px,1fr))">
+            <div class="card">
+              <div class="hint-text">${bi("站外 BYOK 总 Token", "External BYOK Tokens")}</div>
+              <div style="font-size:24px;font-weight:800;font-family:var(--mono);margin:4px 0;color:var(--accent)">${formatCompactTokens(summary.byokTotalTokens)}</div>
+              <div class="hint-text" style="font-size:11.5px">
+                ${bi("输入", "In")} ${formatCompactTokens(summary.byokInputTokens)} · ${bi("输出", "Out")} ${formatCompactTokens(summary.byokOutputTokens)} · ${summary.byokTotalRequests} ${bi("次请求", "reqs")}
+              </div>
+            </div>
+            <div class="card">
+              <div class="hint-text">${bi("Muse 站内估算 Token", "Muse Est. Tokens")}</div>
+              <div style="font-size:24px;font-weight:800;font-family:var(--mono);margin:4px 0">≈ ${formatCompactTokens(summary.museEstimatedTotalTokens)}</div>
+              <div class="hint-text" style="font-size:11.5px">
+                ${bi("输入", "In")} ${formatCompactTokens(summary.museEstimatedInputTokens)} · ${bi("输出", "Out")} ${formatCompactTokens(summary.museEstimatedOutputTokens)}
+              </div>
+            </div>
+            <div class="card">
+              <div class="hint-text">${bi("Muse 站内对话轮次", "Muse Web Turns")}</div>
+              <div style="font-size:24px;font-weight:800;font-family:var(--mono);margin:4px 0">${summary.museTotalTurns}</div>
+              <div class="hint-text" style="font-size:11.5px">${summary.museRows.length} ${bi("个活跃账号", "active accounts")}</div>
+            </div>
+            <div class="card">
+              <div class="hint-text">${bi("Muse 额度消耗增量", "Muse Quota Delta")}</div>
+              <div style="font-size:24px;font-weight:800;font-family:var(--mono);margin:4px 0">+${summary.museTotalQuotaDeltaPercent}%</div>
+              <div class="hint-text" style="font-size:11.5px">${bi("基于官方接口实测统计", "Measured from official quota")}</div>
+            </div>
+          </div>
+
+          <div class="card">
+            <div class="row" style="justify-content:space-between;align-items:center;margin-bottom:8px;flex-wrap:wrap;gap:8px">
+              <div style="font-weight:650;font-size:13.5px">${bi("每日 Token 趋势（最近 14 天）", "Daily Token Trend (Last 14 Days)")}</div>
+              <div class="row" style="gap:12px;font-size:11.5px;color:var(--text-muted)">
+                <span><span style="display:inline-block;width:8px;height:8px;border-radius:2px;background:var(--accent);margin-right:4px"></span>${bi("站外 BYOK", "BYOK")}</span>
+                <span><span style="display:inline-block;width:8px;height:8px;border-radius:2px;background:rgba(16,185,129,0.75);margin-right:4px"></span>${bi("Muse 站内（估算）", "Muse (Est.)")}</span>
+              </div>
+            </div>
+            <div class="row" style="align-items:flex-end;gap:6px">${seriesBars}</div>
+          </div>
+
+          <div class="card">
+            <div class="row" style="justify-content:space-between;align-items:center;margin-bottom:4px">
+              <div style="font-weight:700;font-size:14px">${bi("Muse 站内分账号统计", "Muse Per-Account Usage")}</div>
+              <span class="pill">${summary.museRows.length} ${bi("个账号", "accounts")}</span>
+            </div>
+            <div class="hint-text" style="font-size:11.5px;margin-bottom:6px">
+              ${bi("注：Meta 官方网页端仅返回额度百分比，不公开单次推理 Token；此处额度增量与对话轮次为实测值，Token 数为基于对话文本长度的近似估算。", "Note: Meta web only exposes quota %, not raw inference tokens. Quota delta and turns are exact; Muse token counts are text-based estimates.")}
+            </div>
+            ${museRowsHtml}
+          </div>
+
+          <div class="card">
+            <div class="row" style="justify-content:space-between;align-items:center;margin-bottom:4px">
+              <div style="font-weight:700;font-size:14px">${bi("站外 BYOK 用量（按供应商 / 模型）", "External BYOK Usage (By Provider & Model)")}</div>
+              <span class="pill ok">${summary.byokExactRequests}/${summary.byokTotalRequests} ${bi("精确", "exact")}</span>
+            </div>
+            ${byokRowsHtml}
+          </div>
+        </div>
+      </div>
+    </main>
+  `;
+}
+
+function getEffectiveRelayVaultConfig(): RelayVaultConfig {
+  const fromSnap = snapshot?.settings.relayVault;
+  const base = fromSnap
+    ? {
+        ...createDefaultRelayVaultConfig(),
+        ...fromSnap,
+        relayChainAccountIds: [...(fromSnap.relayChainAccountIds || [])],
+        peerRules: (fromSnap.peerRules || []).map((r) => ({ ...r })),
+        accountProfiles: (fromSnap.accountProfiles || []).map((p) => ({ ...p })),
+      }
+    : createDefaultRelayVaultConfig();
+  if (relayVaultDraft && relayVaultDraftDirty) return relayVaultDraft;
+  relayVaultDraft = base;
+  return base;
+}
+
+function renderSyncStage(): string {
+  if (!snapshot) return `<main class="stage"></main>`;
+  const wd = snapshot.settings.webdav;
+  const noticeHtml = renderSubViewNotice();
+  const rv = getEffectiveRelayVaultConfig();
+  const rvStatus = snapshot.relayVaultStatus;
+  const accounts = snapshot.accounts;
+
+  const tabsHtml = `
+    <div class="sync-subtabs" role="tablist">
+      <button class="sync-subtab ${syncSubTab === "backup" ? "active" : ""}" data-sync-subtab="backup" role="tab">
+        ${ICO.lock} ${bi("加密备份与云同步", "Encrypted Backup & WebDAV")}
+      </button>
+      <button class="sync-subtab ${syncSubTab === "relay_vault" ? "active" : ""}" data-sync-subtab="relay_vault" role="tab">
+        ${ICO.sync} ${bi("共享记忆库与自动接力", "Shared Vault & Auto-Relay")}
+        ${rv.enabled ? `<span class="badge ok">${bi("运行中", "Active")}</span>` : ""}
+      </button>
+    </div>
+  `;
+
+  if (syncSubTab === "relay_vault") {
+    if (!relayVaultSoulAccountId || !accounts.some((a) => a.id === relayVaultSoulAccountId)) {
+      relayVaultSoulAccountId = snapshot.activeAccountId || accounts[0]?.id || "";
+    }
+    if (!relayVaultPeerReaderId || !accounts.some((a) => a.id === relayVaultPeerReaderId)) {
+      relayVaultPeerReaderId = accounts[1]?.id || accounts[0]?.id || "";
+    }
+    if (!relayVaultPeerSourceId || !accounts.some((a) => a.id === relayVaultPeerSourceId)) {
+      relayVaultPeerSourceId = accounts[0]?.id || "";
+    }
+    if (!relayVaultManualSourceId || !accounts.some((a) => a.id === relayVaultManualSourceId)) {
+      relayVaultManualSourceId = snapshot.activeAccountId || accounts[0]?.id || "";
+    }
+
+    const activeSoulProf = rv.accountProfiles.find((p) => p.accountId === relayVaultSoulAccountId);
+    const activeSoulText = activeSoulProf?.soulMd || "";
+    const accById = new Map(accounts.map((a) => [a.id, a]));
+    const chainAccounts = rv.relayChainAccountIds
+      .map((id) => accById.get(id))
+      .filter((a): a is MuseAccountRecord => Boolean(a));
+    const availableForChain = accounts.filter((a) => !rv.relayChainAccountIds.includes(a.id));
+    const hourOpts = Array.from({ length: 24 }, (_, h) => {
+      const label = `${String(h).padStart(2, "0")}:00`;
+      return `<option value="${h}" ${rv.dailyBackupHour === h ? "selected" : ""}>${label}</option>`;
+    }).join("");
+    const fmtTs = (ms: number | null | undefined) =>
+      ms ? new Date(ms).toLocaleString() : bi("尚未执行", "Never");
+
+    return `
+      <main class="stage">
+        <div class="stage-body">
+          <div class="centered-canvas">
+            <div class="canvas-header">
+              <div>
+                <h1>${bi("多号共享记忆库 & 限额自动接力链", "Multi-Account Shared Vault & Auto-Relay")}</h1>
+                <p>${bi("把多账号接入同一个网盘或 WebDAV：每日备份 soul.md / skills / agents / tasks，支持指定账号互读与限额自动接棒。", "Connect accounts to one shared drive or WebDAV: daily backups of soul.md/skills/agents/tasks, peer reading, and automatic quota-limit handoff.")}</p>
+              </div>
+            </div>
+            ${tabsHtml}
+            ${noticeHtml}
+
+            <div class="panel-card">
+              <div class="panel-card-head">
+                <div>
+                  <div class="panel-card-title">${ICO.folder} ${bi("1. 共享存储位置（Google Drive / WebDAV 任选）", "1. Shared Storage Backend")}</div>
+                  <div class="panel-card-desc">${bi("每个账号自动写入 profiles/<账号>/（含 soul.md、skills.md、agents.md、tasks.md），限额应急任务写入 emergency-handoff/pending/。", "Each account writes to profiles/<account>/{soul,skills,agents,tasks}.md; emergency handoffs use emergency-handoff/pending/.")}</div>
+                </div>
+                <label class="rv-inline-toggle">
+                  <span>${bi("启用自动备份与接力", "Enable Automation")}</span>
+                  <input type="checkbox" class="switch" id="rv-enabled" ${rv.enabled ? "checked" : ""} />
+                </label>
+              </div>
+
+              <div class="rv-mode-grid">
+                <button class="rv-mode-btn ${rv.storageMode === "local_folder" ? "active" : ""}" data-rv-mode="local_folder">
+                  <strong>${bi("本地同步目录（推荐）", "Local Sync Folder")}</strong>
+                  <small>${bi("直接指向 Google Drive / iCloud / OneDrive 桌面同步文件夹，零 Token 过期", "Point directly to Google Drive / iCloud / OneDrive desktop folder")}</small>
+                </button>
+                <button class="rv-mode-btn ${rv.storageMode === "webdav" ? "active" : ""}" data-rv-mode="webdav">
+                  <strong>${bi("WebDAV 私有网盘", "Private WebDAV")}</strong>
+                  <small>${bi("复用「加密备份」页的 WebDAV 地址与密码，更重隐私可控", "Reuses your WebDAV server for maximum self-hosted privacy")}</small>
+                </button>
+                <button class="rv-mode-btn ${rv.storageMode === "google_drive" ? "active" : ""}" data-rv-mode="google_drive">
+                  <strong>${bi("Google Drive API 直连", "Google Drive Direct API")}</strong>
+                  <small>${bi("无需桌面客户端，直接通过 Google Drive v3 API 读写共享目录", "Direct read/write via official Google Drive v3 API")}</small>
+                </button>
+              </div>
+
+              ${
+                rv.storageMode === "local_folder"
+                  ? `
+                    <div class="field">
+                      <label>${bi("共享同步目录路径", "Local Sync Folder Path")}</label>
+                      <div class="field-row">
+                        <input id="rv-local-path" class="input" style="flex:1" placeholder="${bi("例如 ~/Google Drive/My Drive/Muse-Relay-Vault", "e.g. ~/Google Drive/My Drive/Muse-Relay-Vault")}" value="${esc(rv.localFolderPath)}" />
+                        <button class="btn" id="btn-rv-pick-folder">${ICO.folder} ${bi("选择文件夹…", "Browse…")}</button>
+                      </div>
+                    </div>
+                  `
+                  : rv.storageMode === "webdav"
+                    ? `
+                      <div class="field">
+                        <label>${bi("WebDAV 子目录名", "WebDAV Subfolder")}</label>
+                        <input id="rv-webdav-subdir" class="input" placeholder="Muse-Relay-Vault" value="${esc(rv.webdavSubdir)}" />
+                        <div class="hint-text" style="margin-top:4px">${
+                          wd.url
+                            ? bi(`当前复用 WebDAV：${esc(wd.url)}`, `Using WebDAV: ${esc(wd.url)}`)
+                            : bi("尚未配置 WebDAV 地址，请先切到左侧「加密备份与云同步」填写 WebDAV 连接信息。", "No WebDAV URL configured yet — set it in the Encrypted Backup tab first.")
+                        }</div>
+                      </div>
+                    `
+                    : `
+                      <div class="field-row">
+                        <div class="field" style="flex:1">
+                          <label>${bi("Google Drive 根目录名", "Drive Root Folder Name")}</label>
+                          <input id="rv-gd-name" class="input" value="${esc(rv.googleDriveFolderName)}" placeholder="Muse-Relay-Vault" />
+                        </div>
+                        <div class="field" style="flex:1">
+                          <label>${bi("指定 Folder ID（可选）", "Explicit Folder ID (Optional)")}</label>
+                          <input id="rv-gd-id" class="input" value="${esc(rv.googleDriveFolderId)}" placeholder="${bi("留空则自动查找或创建", "Leave empty to auto-create")}" />
+                        </div>
+                      </div>
+                      <div class="field">
+                        <label>${bi("Google Drive OAuth Access Token", "Google Drive OAuth Access Token")}</label>
+                        <input id="rv-gd-token" class="input" type="password" value="${esc(rv.googleDriveAccessToken)}" placeholder="ya29.a0..." />
+                        <div class="hint-text" style="margin-top:4px">${bi("Token 仅存本地并仅请求 www.googleapis.com；若不希望手动续期 Token，推荐改用「本地同步目录」直接选择 Google Drive 桌面盘。", "Stored locally and pinned strictly to www.googleapis.com. For zero token expiry, use Local Sync Folder with Google Drive Desktop.")}</div>
+                      </div>
+                    `
+              }
+
+              <div class="field-row" style="justify-content:space-between;align-items:center">
+                <span class="hint-text">${bi(`上次备份：${fmtTs(rvStatus?.lastBackupAtMs)} · 上次扫描：${fmtTs(rvStatus?.lastScanAtMs)}`, `Last backup: ${fmtTs(rvStatus?.lastBackupAtMs)} · Last scan: ${fmtTs(rvStatus?.lastScanAtMs)}`)}</span>
+                <button class="btn primary" id="btn-rv-save">${ICO.shield} ${bi("保存共享库配置", "Save Vault Settings")}</button>
+              </div>
+            </div>
+
+            <div class="panel-card">
+              <div class="panel-card-head">
+                <div>
+                  <div class="panel-card-title">${ICO.fileText} ${bi("2. 每日全号备份 & 各账号 soul.md 人设档案", "2. Daily Backup & Account soul.md")}</div>
+                  <div class="panel-card-desc">${bi("按账号单独维护 soul.md 人设/记忆原则，并自动打包当前会话进度、启用技能与外部 Agent 清单。", "Maintain a dedicated soul.md per account and automatically bundle tasks, enabled skills, and agents.")}</div>
+                </div>
+                <button class="btn primary sm" id="btn-rv-backup-all" ${accounts.length === 0 ? "disabled" : ""}>${ICO.upload} ${bi("立即备份全部账号", "Backup All Now")}</button>
+              </div>
+
+              <div class="field-row" style="align-items:center">
+                <label class="rv-inline-toggle" style="margin-right:12px">
+                  <input type="checkbox" class="switch" id="rv-daily-enabled" ${rv.dailyBackupEnabled ? "checked" : ""} />
+                  <span>${bi("每日自动定时备份", "Daily Auto Backup")}</span>
+                </label>
+                <span class="hint-text">${bi("每日触发时间：", "Run daily after:")}</span>
+                <select id="rv-daily-hour" class="input" style="width:110px">${hourOpts}</select>
+                ${rv.lastDailyBackupDate ? `<span class="badge muted">${bi(`已备 ${esc(rv.lastDailyBackupDate)}`, `Done ${esc(rv.lastDailyBackupDate)}`)}</span>` : ""}
+              </div>
+
+              ${
+                accounts.length === 0
+                  ? `<div class="hint-text">${bi("请先在工作台添加至少一个 Muse 账号。", "Add at least one Muse account first.")}</div>`
+                  : `
+                    <div class="field" style="margin-top:6px">
+                      <div class="field-row" style="justify-content:space-between;align-items:center;margin-bottom:4px">
+                        <label style="margin:0">${bi("编辑账号的 soul.md", "Edit Account soul.md")}</label>
+                        <div class="field-row">
+                          <select id="rv-soul-account" class="input" style="width:190px">
+                            ${accounts.map((a) => `<option value="${esc(a.id)}" ${a.id === relayVaultSoulAccountId ? "selected" : ""}>${esc(a.alias)}</option>`).join("")}
+                          </select>
+                          <button class="btn sm" id="btn-rv-backup-one">${ICO.upload} ${bi("仅备份此号", "Backup This")}</button>
+                        </div>
+                      </div>
+                      <textarea id="rv-soul-text" class="input rv-textarea" rows="5" data-no-i18n="1" placeholder="${bi("# Soul&#10;- 擅长领域：全栈审计 / 架构设计&#10;- 输出风格：先给结论再给步骤&#10;- 长期偏好：...", "# Soul&#10;- Role &amp; strengths&#10;- Preferred tone &amp; constraints")}">${esc(activeSoulText)}</textarea>
+                    </div>
+                  `
+              }
+            </div>
+
+            <div class="panel-card">
+              <div class="panel-card-title">${ICO.link} ${bi("3. 指定账号互相读取共享档案", "3. Cross-Account Peer Sharing Rules")}</div>
+              <div class="panel-card-desc">${bi("配置「账号 A 读取账号 B 的共享备份」，随时一键将 B 的 soul.md / skills / agents / tasks 注入到 A 的当前会话继续协作。", "Configure Account A to read Account B's vault backup and inject it into A's composer with one click.")}</div>
+
+              ${
+                accounts.length < 2
+                  ? `<div class="hint-text">${bi("添加至少 2 个 Muse 账号后即可配置互读规则。", "Add at least 2 Muse accounts to create peer sharing rules.")}</div>`
+                  : `
+                    <div class="rv-peer-adder">
+                      <select id="rv-peer-reader" class="input">
+                        ${accounts.map((a) => `<option value="${esc(a.id)}" ${a.id === relayVaultPeerReaderId ? "selected" : ""}>${bi("接收号：", "Reader: ")}${esc(a.alias)}</option>`).join("")}
+                      </select>
+                      <span class="rv-arrow">←</span>
+                      <select id="rv-peer-source" class="input">
+                        ${accounts.map((a) => `<option value="${esc(a.id)}" ${a.id === relayVaultPeerSourceId ? "selected" : ""}>${bi("读取：", "From: ")}${esc(a.alias)}</option>`).join("")}
+                      </select>
+                      <label class="rv-chk"><input type="checkbox" id="rv-chk-soul" checked /> soul</label>
+                      <label class="rv-chk"><input type="checkbox" id="rv-chk-skills" checked /> skills</label>
+                      <label class="rv-chk"><input type="checkbox" id="rv-chk-agents" checked /> agents</label>
+                      <label class="rv-chk"><input type="checkbox" id="rv-chk-tasks" checked /> tasks</label>
+                      <button class="btn sm primary" id="btn-rv-add-peer">${ICO.plus} ${bi("添加规则", "Add Rule")}</button>
+                    </div>
+                  `
+              }
+
+              <div class="rv-list">
+                ${
+                  rv.peerRules.length === 0
+                    ? `<div class="hint-text">${bi("暂无互读规则。添加后支持一键读取并注入协作上下文。", "No peer rules yet.")}</div>`
+                    : rv.peerRules
+                        .map((rule) => {
+                          const readerName = accById.get(rule.readerAccountId)?.alias || rule.readerAccountId;
+                          const sourceName = accById.get(rule.sourceAccountId)?.alias || rule.sourceAccountId;
+                          const tags = [
+                            rule.includeSoul ? "soul.md" : "",
+                            rule.includeSkills ? "skills" : "",
+                            rule.includeAgents ? "agents" : "",
+                            rule.includeTasks ? "tasks" : "",
+                          ].filter(Boolean);
+                          return `
+                            <div class="rv-row">
+                              <div class="rv-row-main">
+                                <strong data-no-i18n="1">${esc(readerName)}</strong>
+                                <span class="rv-arrow">←</span>
+                                <span data-no-i18n="1">${esc(sourceName)}</span>
+                                <span class="rv-tags">${tags.map((tg) => `<span class="badge muted">${tg}</span>`).join("")}</span>
+                              </div>
+                              <div class="rv-row-ops">
+                                <button class="btn xs" data-rv-peer-inject="${esc(rule.id)}" data-auto="0">${bi("读取到输入框", "Load Draft")}</button>
+                                <button class="btn xs primary" data-rv-peer-inject="${esc(rule.id)}" data-auto="1">${ICO.send} ${bi("读取并发送", "Inject & Send")}</button>
+                                <button class="btn xs danger-ghost" data-rv-peer-del="${esc(rule.id)}">${ICO.trash}</button>
+                              </div>
+                            </div>
+                          `;
+                        })
+                        .join("")
+                }
+              </div>
+            </div>
+
+            <div class="panel-card">
+              <div class="panel-card-head">
+                <div>
+                  <div class="panel-card-title">${ICO.zap} ${bi("4. 限额应急自动接力链（多号串联接棒）", "4. Quota-Limit Emergency Relay Chain")}</div>
+                  <div class="panel-card-desc">${bi("当接力链中某账号剩余额度触达阈值时，自动打包 soul.md + 技能 + 当前进度写入 emergency-handoff/pending/，并立刻唤醒下一棒健康账号接力；后台按设定周期扫描紧急目录，自动认领来自其他设备的应急任务。", "When an account hits the quota threshold, automatically saves a handoff packet to emergency-handoff/pending/ and wakes the next healthy account in order.")}</div>
+                </div>
+                <label class="rv-inline-toggle">
+                  <span>${bi("开启自动接力", "Auto-Relay")}</span>
+                  <input type="checkbox" class="switch" id="rv-auto-relay" ${rv.autoRelayEnabled ? "checked" : ""} />
+                </label>
+              </div>
+
+              <div class="field-row">
+                <div class="field" style="flex:1">
+                  <label>${bi("自动触发阈值（剩余额度 ≤）", "Trigger Threshold (Remaining ≤)")}</label>
+                  <select id="rv-threshold" class="input">
+                    ${[0, 5, 10, 15, 20].map((v) => `<option value="${v}" ${rv.relayThresholdRemainingPct === v ? "selected" : ""}>${v}%</option>`).join("")}
+                  </select>
+                </div>
+                <div class="field" style="flex:1">
+                  <label>${bi("扫描 emergency-handoff 周期", "Emergency Folder Scan Interval")}</label>
+                  <select id="rv-scan-interval" class="input">
+                    ${[15, 30, 60, 120].map((v) => `<option value="${v}" ${rv.emergencyScanIntervalMins === v ? "selected" : ""}>${bi(`每 ${v} 分钟`, `Every ${v} min`)}</option>`).join("")}
+                  </select>
+                </div>
+              </div>
+
+              <div class="rv-chain-box">
+                <div class="rv-chain-head">
+                  <strong>${bi("接力链顺序（从第 1 棒依次向后接力，末尾自动循环）", "Relay Chain Order (1 → 2 → 3 → …)")}</strong>
+                  ${
+                    availableForChain.length > 0
+                      ? `
+                        <div class="field-row">
+                          <select id="rv-chain-add-select" class="input" style="width:180px">
+                            ${availableForChain.map((a) => `<option value="${esc(a.id)}">${esc(a.alias)}</option>`).join("")}
+                          </select>
+                          <button class="btn sm" id="btn-rv-chain-add">${ICO.plus} ${bi("加入链条", "Add to Chain")}</button>
+                        </div>
+                      `
+                      : ""
+                  }
+                </div>
+                ${
+                  chainAccounts.length === 0
+                    ? `<div class="hint-text">${bi("尚未添加接力链账号；留空时手动接力将按账号列表顺序挑选健康账号。", "No accounts in chain yet.")}</div>`
+                    : `
+                      <div class="rv-list">
+                        ${chainAccounts
+                          .map((acc, idx) => {
+                            const rem = getAccountRemainingPercent(acc);
+                            const badgeCls =
+                              acc.authState === "logged_out"
+                                ? "danger"
+                                : rem !== null && rem <= rv.relayThresholdRemainingPct
+                                  ? "warn"
+                                  : "ok";
+                            const badgeTxt =
+                              acc.authState === "logged_out"
+                                ? bi("未登录", "Logged Out")
+                                : rem !== null
+                                  ? bi(`剩余 ${rem}%`, `${rem}% left`)
+                                  : bi("待同步", "Pending");
+                            return `
+                              <div class="rv-row">
+                                <div class="rv-row-main">
+                                  <span class="rv-step-num">#${idx + 1}</span>
+                                  <strong data-no-i18n="1">${esc(acc.alias)}</strong>
+                                  <span class="badge ${badgeCls}">${badgeTxt}</span>
+                                </div>
+                                <div class="rv-row-ops">
+                                  <button class="btn xs" data-rv-chain-move="${esc(acc.id)}" data-dir="-1" ${idx === 0 ? "disabled" : ""}>↑</button>
+                                  <button class="btn xs" data-rv-chain-move="${esc(acc.id)}" data-dir="1" ${idx === chainAccounts.length - 1 ? "disabled" : ""}>↓</button>
+                                  <button class="btn xs danger-ghost" data-rv-chain-rm="${esc(acc.id)}">${ICO.trash}</button>
+                                </div>
+                              </div>
+                            `;
+                          })
+                          .join("")}
+                      </div>
+                    `
+                }
+              </div>
+
+              <div class="field-row" style="margin-top:8px;flex-wrap:wrap;gap:8px">
+                ${
+                  accounts.length >= 2
+                    ? `
+                      <select id="rv-manual-source" class="input" style="width:180px">
+                        ${accounts.map((a) => `<option value="${esc(a.id)}" ${a.id === relayVaultManualSourceId ? "selected" : ""}>${bi("从：", "From: ")}${esc(a.alias)}</option>`).join("")}
+                      </select>
+                      <button class="btn primary" id="btn-rv-trigger-handoff">${ICO.zap} ${bi("立即接力给下一棒", "Handoff Now")}</button>
+                    `
+                    : ""
+                }
+                <button class="btn" id="btn-rv-scan-now">${ICO.refresh} ${bi("立即扫描紧急目录并认领", "Scan Emergency Folder")}</button>
+              </div>
+
+              <div class="rv-pending-box">
+                <div class="rv-pending-head">
+                  <span>${bi("紧急待认领队列", "Pending Emergency Handoffs")} (<code>emergency-handoff/pending/</code>)</span>
+                  <span class="badge ${(rvStatus?.pendingEmergencyCount || 0) > 0 ? "warn" : "muted"}">${rvStatus?.pendingEmergencyCount || 0}</span>
+                </div>
+                ${
+                  (rvStatus?.pendingTasks || []).length === 0
+                    ? `<div class="hint-text">${esc(rvStatus?.lastMessage || bi("当前无待认领任务。若其他设备向该目录投递 .md 任务包，将在下次扫描时自动唤醒可用账号接手。", "No pending handoff tasks."))}</div>`
+                    : (rvStatus?.pendingTasks || [])
+                        .map(
+                          (task) => `
+                            <div class="rv-pending-item" data-no-i18n="1">
+                              <div><strong>${esc(task.title)}</strong> <span class="badge muted">${esc(task.sourceAccountAlias)}</span></div>
+                              <div class="hint-text">${esc(task.preview || task.fileName)}</div>
+                            </div>
+                          `
+                        )
+                        .join("")
+                }
+              </div>
+            </div>
+          </div>
+        </div>
+      </main>
+    `;
+  }
+
+  return `
+    <main class="stage">
+      <div class="stage-body">
+        <div class="centered-canvas">
+          <div class="canvas-header">
+            <div>
+              <h1>加密备份与云同步</h1>
+              <p>所有账号 Cookie、代理配置、群聊记录与 Skill/插件均采用本地 AES-256-GCM 端到端加密。</p>
+            </div>
+          </div>
+          ${tabsHtml}
+          ${noticeHtml}
+
+          <div class="panel-card">
+            <div class="panel-card-title">${ICO.lock} 本地加密备份文件（.musebackup）</div>
+            <div class="panel-card-desc">口令仅在本地用于 PBKDF2-SHA256 密钥派生与加解密，绝不上传。导入采用增量合并，不会覆盖本地已有数据。</div>
+            <div class="field">
+              <label>加密 / 解密口令（至少 4 位）</label>
+              <input id="sync-passphrase" class="input" type="password" placeholder="输入自定义口令…" value="${esc(syncPassphrase)}" />
+            </div>
+            <div class="field-row">
+              <button class="btn primary" id="btn-export-backup">${ICO.download} 导出加密备份</button>
+              <button class="btn" id="btn-import-backup">${ICO.upload} 导入并增量合并</button>
+            </div>
+          </div>
+
+          <div class="panel-card">
+            <div class="panel-card-title">${ICO.sync} WebDAV 端到端加密云同步</div>
+            <div class="panel-card-desc">兼容坚果云、Nextcloud、AList / OpenList、NAS 等标准 WebDAV 服务（公网强制 HTTPS，局域网支持 HTTP）。</div>
+            <div class="field">
+              <label>WebDAV 目录地址</label>
+              <input id="wd-url" class="input" placeholder="例如 https://dav.jianguoyun.com/dav/muse-switcher/" value="${esc(wd.url)}" />
+            </div>
+            <div class="field-row">
+              <div class="field" style="flex:1">
+                <label>用户名</label>
+                <input id="wd-user" class="input" value="${esc(wd.username)}" />
+              </div>
+              <div class="field" style="flex:1">
+                <label>应用密码</label>
+                <input id="wd-pass" class="input" type="password" value="${esc(wd.password)}" />
+              </div>
+              <div class="field" style="flex:1">
+                <label>同步文件名</label>
+                <input id="wd-file" class="input" value="${esc(wd.filename)}" />
+              </div>
+            </div>
+            <div class="field-row">
+              <button class="btn" id="btn-wd-test">测试连接</button>
+              <button class="btn primary" id="btn-wd-push">${ICO.upload} 加密上传</button>
+              <button class="btn" id="btn-wd-pull">${ICO.download} 拉取合并</button>
+            </div>
+          </div>
+
+          <div class="panel-card">
+            <div class="panel-card-title">${ICO.puzzle} 从旧版 Chrome 扩展迁移</div>
+            <div class="panel-card-desc">选择旧版扩展导出的 <code>muse-accounts-YYYY-MM-DD.json</code>，一键迁移全部账号与登录态到独立桌面容器。</div>
+            <div><button class="btn" id="btn-import-legacy-chrome">${ICO.upload} 导入旧版扩展 JSON</button></div>
+          </div>
+        </div>
+      </div>
+    </main>
+  `;
+}
+
+function renderSettingsStage(): string {
+  if (!snapshot) return `<main class="stage"></main>`;
+  const st = snapshot.settings;
+  const upd = snapshot.updateState;
+  const isChecking = upd?.status === "checking";
+  const isUpdating = upd?.status === "downloading" || upd?.status === "installing";
+  const pct = Math.round((upd?.progress || 0) * 100);
+
+  const noticeHtml = renderSubViewNotice();
+
+  return `
+    <main class="stage">
+      <div class="stage-body">
+        <div class="centered-canvas">
+          <div class="canvas-header">
+            <div>
+              <h1>${t("settingsTitle", languagePref)}</h1>
+              <p>Muse Switcher v${esc(snapshot.appVersion)} · ${isWinPlatform() ? "Native Windows Tauri + WebView2" : "Native macOS AppKit + WKWebView"}</p>
+            </div>
+          </div>
+          ${noticeHtml}
+
+          <div class="panel-card">
+            <div class="panel-card-head">
+              <div>
+                <div class="panel-card-title">
+                  ${ICO.sparkles} 软件更新与自动升级
+                  <span class="badge muted">当前 v${esc(snapshot.appVersion)}</span>
+                  ${
+                    upd?.hasUpdate && upd.latestVersion
+                      ? `<span class="badge">新版本 v${esc(upd.latestVersion)}</span>`
+                      : upd?.status === "up_to_date"
+                        ? `<span class="badge ok">已是最新</span>`
+                        : ""
+                  }
+                </div>
+                <div class="panel-card-desc">${esc(upd?.message || "从 GitHub Releases 检查新版本，并支持一键下载、自动替换与重启。")}</div>
+              </div>
+              <div class="field-row">
+                <button class="btn sm" id="btn-check-updates" ${isChecking || isUpdating ? "disabled" : ""}>${ICO.refresh} ${isChecking ? "检查中…" : "检查更新"}</button>
+                ${
+                  upd?.hasUpdate
+                    ? `<button class="btn sm primary" id="btn-open-update-modal-settings" ${isUpdating ? "disabled" : ""}>${ICO.download} ${isUpdating ? `更新中 ${pct}%` : "立即自动更新"}</button>`
+                    : ""
+                }
+              </div>
+            </div>
+            ${
+              isUpdating
+                ? `<div class="update-banner">
+                    <div class="quota-row"><strong data-upd-progress-msg="1">${esc(upd?.message || "正在更新…")}</strong><span data-upd-progress-pct="1">${pct}%</span></div>
+                    <div class="quota-bar"><div class="quota-fill" data-upd-progress-bar="1" style="width:${pct}%"></div></div>
+                  </div>`
+                : ""
+            }
+            <div class="toggle-row" style="border-top:1px solid var(--border);padding-top:10px">
+              <div>
+                <strong>启动时自动检查更新</strong>
+                <small>后台静默检测 GitHub Releases 新版本，有更新时在顶部栏轻提示。</small>
+              </div>
+              <input type="checkbox" class="switch" id="set-auto-updates" ${st.autoCheckUpdates !== false ? "checked" : ""} />
+            </div>
+          </div>
+
+          <div class="panel-card">
+            <div class="panel-card-title">常规与保活</div>
+            <div class="toggle-row">
+              <div>
+                <strong>工具权限自动审批（Muse 前台与后台保活账号）</strong>
+                <small>自动点击授权按钮，严格拦截删除、退出、支付、改密等高危操作。</small>
+              </div>
+              <input type="checkbox" class="switch" id="set-auto-approve" ${st.autoApprove ? "checked" : ""} />
+            </div>
+            ${(() => {
+              const autoPl = snapshot.plugins.find((p) => p.id === "builtin-auto-approve");
+              const preferSingle = autoPl?.config?.preferSingleAllow !== false;
+              return `
+                <div class="toggle-row">
+                  <div>
+                    <strong>${bi("自动审批策略", "Auto-Approve Strategy")}</strong>
+                    <small>${bi("默认优先点击「允许一次」；也可切换为优先点击「总是允许 / 始终允许」（仍严格拦截高危操作）。", "Defaults to clicking Allow Once; can switch to prefer Always Allow (high-risk actions remain blocked).")}</small>
+                  </div>
+                  <select id="set-auto-approve-mode" class="select" style="min-width:205px">
+                    <option value="single" ${preferSingle ? "selected" : ""}>${bi("优先「允许一次」（推荐）", "Prefer Allow Once (Recommended)")}</option>
+                    <option value="always" ${!preferSingle ? "selected" : ""}>${bi("优先「总是允许」", "Prefer Always Allow")}</option>
+                  </select>
+                </div>
+              `;
+            })()}
+            <div class="toggle-row">
+              <div>
+                <strong>同网络最大预热账号数</strong>
+                <small>未单独配置代理的账号共用同一网络出口；默认最多预热 2 个最近使用的账号，兼顾秒切与账号安全。配置了独立代理的账号不受此上限限制。</small>
+              </div>
+              <select id="set-same-proxy-limit" class="select" style="min-width:205px">
+                ${[
+                  { v: 1, label: "仅当前 1 个（最稳妥）" },
+                  { v: 2, label: "最多 2 个（推荐）" },
+                  { v: 3, label: "最多 3 个（更流畅）" },
+                  { v: 8, label: "最多 8 个（全预热）" },
+                ]
+                  .map((opt) => {
+                    const cur = st.isolateSameProxyKeepAlive ? 1 : (st.sameProxyWarmLimit ?? 2);
+                    const matched = cur === opt.v || (opt.v === 8 && cur > 3);
+                    return `<option value="${opt.v}" ${matched ? "selected" : ""}>${opt.label}</option>`;
+                  })
+                  .join("")}
+              </select>
+            </div>
+            <div class="toggle-row">
+              <div>
+                <strong>后台账号静默休眠（降低同 IP 风控）</strong>
+                <small>切走后自动暂停隐藏账号的后台长连接与心跳请求，减少同网络下的并发活动并节省内存与电量；切回时自动无感恢复。</small>
+              </div>
+              <input type="checkbox" class="switch" id="set-pause-bg-conns" ${st.pauseBackgroundConnections !== false ? "checked" : ""} />
+            </div>
+            <div class="toggle-row">
+              <div>
+                <strong>立即释放后台内存</strong>
+                <small>立即卸载所有非当前展示的后台 WebView 进程以释放内存（账号登录态与 Cookie 会完整保留在本地磁盘）。</small>
+              </div>
+              <button class="btn sm" id="btn-free-bg-memory">${ICO.zap} 释放内存</button>
+            </div>
+            <div class="toggle-row">
+              <div>
+                <strong>后台任务完成与授权提醒（macOS 系统通知）</strong>
+                <small>当后台或最小化的 Muse 账号完成回复，或等待授权确认时，发送系统通知，点击直达对应账号。</small>
+              </div>
+              <input type="checkbox" class="switch" id="set-desktop-notify" ${st.desktopNotifications !== false ? "checked" : ""} />
+            </div>
+            <div class="toggle-row">
+              <div>
+                <strong>关闭窗口时最小化到系统托盘</strong>
+                <small>保留菜单栏快捷入口与后台保活状态。</small>
+              </div>
+              <input type="checkbox" class="switch" id="set-tray" ${st.minimizeToTray ? "checked" : ""} />
+            </div>
+            <div class="toggle-row">
+              <div>
+                <strong>后台静默保活 / 额度巡检间隔</strong>
+                <small>设为 0 表示仅手动刷新。</small>
+              </div>
+              <select id="set-sync-interval" class="select" style="width:140px">
+                ${[0, 5, 15, 30, 60]
+                  .map(
+                    (m) =>
+                      `<option value="${m}" ${st.silentSyncIntervalMins === m ? "selected" : ""}>${m === 0 ? "仅手动 (0)" : `每 ${m} 分钟`}</option>`
+                  )
+                  .join("")}
+              </select>
+            </div>
+            <div class="toggle-row">
+              <div>
+                <strong>${t("settingsLangTitle", languagePref)}</strong>
+                <small>${t("settingsLangDesc", languagePref)}</small>
+              </div>
+              <select id="set-language" class="select" style="width:140px">
+                <option value="auto" ${languagePref === "auto" ? "selected" : ""}>${t("settingsLangAuto", languagePref)}</option>
+                <option value="zh-CN" ${languagePref === "zh-CN" ? "selected" : ""}>简体中文</option>
+                <option value="en-US" ${languagePref === "en-US" ? "selected" : ""}>English</option>
+              </select>
+            </div>
+            <div class="toggle-row">
+              <div>
+                <strong>${t("settingsThemeTitle", languagePref)}</strong>
+                <small>${t("settingsThemeDesc", languagePref)}</small>
+              </div>
+              <select id="set-theme" class="select" style="width:140px">
+                <option value="system" ${st.theme === "system" ? "selected" : ""}>${t("settingsThemeAuto", languagePref)}</option>
+                <option value="light" ${st.theme === "light" ? "selected" : ""}>${t("settingsThemeLight", languagePref)}</option>
+                <option value="dark" ${st.theme === "dark" ? "selected" : ""}>${t("settingsThemeDark", languagePref)}</option>
+              </select>
+            </div>
+            <div class="toggle-row">
+              <div>
+                <strong>${bi("随头像动态强调色（可选）", "Dynamic Avatar Accent (Optional)")}</strong>
+                <small>${bi("开启后自动提取当前 Muse 头像主色调微调界面强调色；关闭则保持默认主题色。", "Subtly adapts accent color from active Muse avatar; off keeps default accent.")}</small>
+              </div>
+              <input type="checkbox" class="switch" id="set-dynamic-accent" ${dynamicAvatarAccent ? "checked" : ""} />
+            </div>
+            <div class="toggle-row">
+              <div>
+                <strong>${t("settingsPinTitle", languagePref)}</strong>
+                <small>${t("settingsPinDesc", languagePref)}</small>
+              </div>
+              <div class="field-row" style="gap:6px">
+                <button class="btn sm" id="btn-open-pin-setup">${ICO.lock} ${privacyPin ? t("settingsPinChange", languagePref) : t("settingsPinSet", languagePref)}</button>
+                ${privacyPin ? `<button class="btn sm" id="btn-settings-lock-now">${t("settingsPinLockNow", languagePref)}</button>` : ""}
+                ${privacyPin ? `<button class="btn sm danger" id="btn-clear-pin">${t("settingsPinClear", languagePref)}</button>` : ""}
+              </div>
+            </div>
+          </div>
+
+          <div class="panel-card">
+            <div class="panel-card-title">Muse 站点选择器适配器覆盖（高级）</div>
+            <div class="panel-card-desc">当 muse.ai 前端 DOM 更新导致群聊无法定位输入框或回复区域时，可在此覆盖选择器配置（JSON 数组）。</div>
+            <textarea id="site-adapters-json" class="textarea mono" rows="8" placeholder="留空表示使用内置 Muse 适配规则…">${esc(snapshot.siteAdapters.overrideJson || JSON.stringify(snapshot.siteAdapters.adapters[0], null, 2))}</textarea>
+            <div class="field-row">
+              <button class="btn primary" id="btn-save-adapters">保存适配覆盖</button>
+              <button class="btn" id="btn-reset-adapters">恢复默认</button>
+            </div>
+          </div>
+
+          <div class="panel-card">
+            <div class="panel-card-head">
+              <div>
+                <div class="panel-card-title">${ICO.github} 开源仓库与反馈</div>
+                <div class="panel-card-desc">喜欢欢迎点个 Star 支持，有新需求或问题欢迎提交 Issue。</div>
+              </div>
+              <div class="field-row">
+                <button class="btn sm primary" data-open-url="${GITHUB_REPO_URL}">${ICO.github} Star</button>
+                <button class="btn sm" data-open-url="${GITHUB_ISSUE_URL}">${ICO.messageCircle} 提 Issue</button>
+              </div>
+            </div>
+          </div>
+
+          <div class="panel-card">
+            <div class="panel-card-title">本地数据目录</div>
+            <div class="hint-text">数据目录：<code>${esc(snapshot.userDataDir)}</code><br/>Skills 目录：<code>${esc(snapshot.skillsDir)}</code></div>
+          </div>
+        </div>
+      </div>
+    </main>
+  `;
+}
+
+// ------------------------------------------------------------------ Modals
+
+function renderModal(): string {
+  if (!modal || !snapshot) return "";
+
+  const modalBackdropCls = modalNeedsAnim ? "modal-backdrop animate-in" : "modal-backdrop";
+  const modalBoxCls = modalNeedsAnim ? "modal-box animate-in" : "modal-box";
+
+  if (modal.kind === "relay") {
+    const rm = modal;
+    const cfg = snapshot.settings.relay || {
+      enabled: false,
+      port: 17420,
+      token: "",
+      relayUrl: "",
+      roomId: "",
+      e2eeKey: "",
+      mobileBaseUrl: "https://museswitcher.org/mobile/",
+    };
+    const st = snapshot.relayState;
+    const lanUrls = st?.lanUrls || [];
+    const safeIdx = Math.min(rm.selectedLanIdx, Math.max(0, lanUrls.length - 1));
+    const activeLanBase = lanUrls[safeIdx] || "";
+    const activeLanPairUrl = activeLanBase && cfg.token ? `${activeLanBase}/#pair=${cfg.token}` : st?.pairUrl || "";
+    const remotePairUrl = st?.remotePairUrl || "";
+
+    const statusBadge = !cfg.enabled
+      ? `<span class="relay-status-pill">未开启</span>`
+      : rm.tab === "remote"
+        ? st?.remoteConnected
+          ? `<span class="relay-status-pill ok">● 公网加密中继已连接${st.connectedPeers > 0 ? ` · ${st.connectedPeers} 台手机在线` : ""}</span>`
+          : `<span class="relay-status-pill">${cfg.relayUrl ? "正在连接公网中继…" : "未填写中继地址"}</span>`
+        : st?.running
+          ? `<span class="relay-status-pill ok">● 局域网服务运行中 (端口 ${st.port})</span>`
+          : `<span class="relay-status-pill">正在启动局域网服务…</span>`;
+
+    return `
+      <div class="${modalBackdropCls}" id="modal-backdrop">
+        <div class="${modalBoxCls}" style="max-width:560px">
+          <div class="modal-head">
+            <span>${ICO.phone} 手机互联 · Muse Relay</span>
+            <button class="icon-op" id="btn-close-modal">${ICO.close}</button>
+          </div>
+          <div class="modal-body" style="gap:14px">
+            <div style="display:flex;align-items:center;justify-content:space-between;gap:12px">
+              <div>
+                <div style="font-weight:650;font-size:14px">启用手机端远程连接</div>
+                <div class="hint-text">电脑保持开机时，手机浏览器扫码即可像 App 一样控制所有 Muse 账号与群聊</div>
+              </div>
+              <button class="btn sm ${cfg.enabled ? "primary" : ""}" id="btn-relay-toggle">
+                ${cfg.enabled ? "已开启 · 点击关闭" : "立即开启"}
+              </button>
+            </div>
+
+            <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap">
+              <div class="seg-group">
+                <button class="seg-btn ${rm.tab === "lan" ? "active" : ""}" id="btn-relay-tab-lan">局域网 / Tailscale 直连</button>
+                <button class="seg-btn ${rm.tab === "remote" ? "active" : ""}" id="btn-relay-tab-remote">公网加密中继 (4G/5G)</button>
+              </div>
+              ${statusBadge}
+            </div>
+
+            ${st?.error ? `<div class="msg-err">${esc(st.error)}</div>` : ""}
+
+            ${
+              rm.tab === "lan"
+                ? `
+              ${
+                cfg.enabled && activeLanPairUrl
+                  ? `
+                <div class="relay-qr-wrap">
+                  <div class="relay-qr-box">${makeQrSvg(activeLanPairUrl)}</div>
+                  <div class="relay-qr-info">
+                    <div style="font-weight:650;font-size:13.5px">手机相机扫码即用（可添加到主屏幕）</div>
+                    ${
+                      lanUrls.length > 1
+                        ? `<div class="field" style="margin:0">
+                            <select id="m-relay-lan-select" class="input" style="padding:5px 8px;font-size:12px">
+                              ${lanUrls
+                                .map(
+                                  (u, i) =>
+                                    `<option value="${i}" ${i === safeIdx ? "selected" : ""}>${esc(u)}${u.includes("100.") ? " (Tailscale)" : ""}</option>`
+                                )
+                                .join("")}
+                            </select>
+                          </div>`
+                        : ""
+                    }
+                    <div class="relay-url-box">${esc(activeLanPairUrl)}</div>
+                    <div style="display:flex;gap:8px;flex-wrap:wrap">
+                      <button class="btn sm primary" id="btn-copy-lan-pair">复制配对链接</button>
+                      <button class="btn sm" id="btn-open-lan-preview">本机浏览器预览</button>
+                    </div>
+                  </div>
+                </div>
+              `
+                  : `<div class="hint-text" style="padding:18px;text-align:center;background:var(--panel-subtle);border-radius:12px">点击上方「立即开启」后，将自动生成局域网 / Tailscale 扫码配对二维码。</div>`
+              }
+              <div class="field" style="display:flex;flex-direction:row;align-items:center;gap:10px;margin:0">
+                <label style="margin:0;white-space:nowrap">监听端口</label>
+                <input id="m-relay-port" class="input" type="number" min="1024" max="65535" value="${esc(rm.portInput)}" style="width:110px" />
+                <button class="btn sm" id="btn-save-relay-port">应用端口</button>
+                <span class="hint-text">手机需与电脑在同一 Wi-Fi 或 Tailscale 虚拟局域网</span>
+              </div>
+            `
+                : `
+              <div class="field" style="margin:0">
+                <label>Cloudflare Worker 中继地址（AES-256-GCM 端到端加密，服务器看不到明文）</label>
+                <div style="display:flex;gap:8px;flex-wrap:wrap">
+                  <input id="m-relay-url" class="input mono" value="${esc(rm.relayUrlInput)}" placeholder="例如：wss://muse-switcher-relay.your-name.workers.dev" style="flex:1;min-width:220px" />
+                  <button class="btn sm" id="btn-test-relay-url" ${rm.testing ? "disabled" : ""}>${rm.testing ? "检测中…" : "测试中继"}</button>
+                  <button class="btn sm primary" id="btn-save-relay-url" ${rm.testing ? "disabled" : ""}>保存并连接</button>
+                </div>
+                <div class="hint-text">
+                  免费自建（每天 10 万次免费请求，支持直接粘贴 https:// 或 wss://）：
+                  <a href="#" data-open-url="https://github.com/lucaisgrowing/muse-switcher/tree/main/relay-worker">查看 1 分钟部署说明</a>
+                </div>
+              </div>
+
+              ${
+                rm.diagResult
+                  ? `<div class="relay-diag-card ${rm.diagResult.ok ? "ok" : "err"}">
+                      <div class="relay-diag-head">
+                        <span>${rm.diagResult.ok ? "✅" : "❌"} ${esc(rm.diagResult.summary)}</span>
+                      </div>
+                      <div class="relay-diag-steps">
+                        ${rm.diagResult.steps
+                          .map(
+                            (step) => `
+                            <div class="relay-diag-step ${step.ok ? "ok" : "err"}">
+                              <span class="relay-diag-dot">${step.ok ? "✓" : "✕"}</span>
+                              <span class="relay-diag-lbl">${esc(step.label)}</span>
+                              <span class="relay-diag-det">${esc(step.detail)}</span>
+                            </div>`
+                          )
+                          .join("")}
+                      </div>
+                      ${rm.diagResult.hint ? `<div class="relay-diag-hint">💡 ${esc(rm.diagResult.hint)}</div>` : ""}
+                    </div>`
+                  : ""
+              }
+
+              <div class="relay-trouble-box">
+                <button class="relay-trouble-toggle" id="btn-toggle-troubleshoot" type="button">
+                  <span>🔧 部署报错 / 不确定好没好？粘贴终端输出一键排障</span>
+                  <span>${rm.troubleshootOpen ? "▴" : "▾"}</span>
+                </button>
+                ${
+                  rm.troubleshootOpen
+                    ? `<div class="relay-trouble-body">
+                        <textarea id="m-relay-troubleshoot" class="input textarea mono" rows="3" placeholder="把终端的报错信息（如 ✘ [ERROR] ...）或部署后打印的网址整段粘贴到这里…">${esc(rm.troubleshootInput || "")}</textarea>
+                        <div style="display:flex;gap:8px;align-items:center;justify-content:space-between;flex-wrap:wrap">
+                          <span class="hint-text">自动识别常见部署报错，或自动提取网址并实测连通性</span>
+                          <button class="btn sm primary" id="btn-run-troubleshoot" ${rm.testing ? "disabled" : ""}>立即诊断</button>
+                        </div>
+                        ${
+                          rm.troubleshootOutcome
+                            ? `<div class="relay-diag-card ${rm.troubleshootOutcome.status}">
+                                <div class="relay-diag-head">${
+                                  rm.troubleshootOutcome.status === "ok"
+                                    ? "✅"
+                                    : rm.troubleshootOutcome.status === "warn"
+                                      ? "⚠️"
+                                      : "❌"
+                                } ${esc(rm.troubleshootOutcome.title)}</div>
+                                <div class="relay-diag-hint" style="margin-top:4px"><strong>原因：</strong>${esc(rm.troubleshootOutcome.reason)}</div>
+                                <div class="relay-diag-hint" style="margin-top:4px"><strong>解决：</strong>${esc(rm.troubleshootOutcome.solution)}</div>
+                                ${
+                                  rm.troubleshootOutcome.fixCommand
+                                    ? `<div class="relay-cmd-row">
+                                        <code>${esc(rm.troubleshootOutcome.fixCommand)}</code>
+                                        <button class="btn sm" id="btn-copy-fix-cmd" data-cmd="${esc(rm.troubleshootOutcome.fixCommand)}">复制命令</button>
+                                      </div>`
+                                    : ""
+                                }
+                              </div>`
+                            : ""
+                        }
+                      </div>`
+                    : ""
+                }
+              </div>
+              ${
+                cfg.enabled && remotePairUrl
+                  ? `
+                <div class="relay-qr-wrap">
+                  <div class="relay-qr-box">${makeQrSvg(remotePairUrl)}</div>
+                  <div class="relay-qr-info">
+                    <div style="font-weight:650;font-size:13.5px">4G / 5G 外网端到端加密配对码</div>
+                    <div class="hint-text">加密密钥仅保存在二维码与本地设备中，中继服务器仅转发密文。</div>
+                    <div class="relay-url-box">${esc(remotePairUrl)}</div>
+                    <div style="display:flex;gap:8px;flex-wrap:wrap">
+                      <button class="btn sm primary" id="btn-copy-remote-pair">复制外网配对链接</button>
+                    </div>
+                  </div>
+                </div>
+              `
+                  : `<div class="hint-text" style="padding:16px;text-align:center;background:var(--panel-subtle);border-radius:12px">填入你的 Cloudflare Worker 中继地址并开启服务后，这里会生成外网端到端加密配对二维码。</div>`
+              }
+            `
+            }
+            <div class="hint-text" style="margin-top:10px;font-size:11.5px;opacity:.85">安全提示：配对凭证保存在二维码链接与手机本地存储中，共享屏幕或更换设备后建议点击下方「重置配对密钥」立即作废旧令牌。</div>
+          </div>
+          <div class="modal-foot" style="justify-content:space-between">
+            <button class="btn sm" id="btn-reset-relay-secrets" title="立即作废旧二维码与已配对手机">重置配对密钥</button>
+            <button class="btn primary" id="btn-cancel-modal">完成</button>
+          </div>
+        </div>
+      </div>
+    `;
+  }
+
+  if (modal.kind === "downloads") {
+    const items = snapshot.downloads || [];
+    const hasFinished = items.some((d) => d.status !== "downloading");
+    const rowsHtml =
+      items.length === 0
+        ? `<div class="hint-text" style="padding:20px 0;text-align:center">当前没有下载记录</div>`
+        : items
+            .map((d) => {
+              const isDl = d.status === "downloading";
+              const isDone = d.status === "done";
+              const isErr = d.status === "error";
+              const hasTot = (d.totalBytes || 0) > 0;
+              const pct = hasTot ? Math.min(100, Math.round((d.receivedBytes / d.totalBytes) * 100)) : 0;
+              const meta = isDl
+                ? hasTot
+                  ? `${formatDownloadSize(d.receivedBytes)} / ${formatDownloadSize(d.totalBytes)} (${pct}%)`
+                  : `${formatDownloadSize(d.receivedBytes)} · 下载中…`
+                : isDone
+                  ? `已保存 · ${formatDownloadSize(d.totalBytes || d.receivedBytes)}`
+                  : isErr
+                    ? `下载失败：${d.error || "未知错误"}`
+                    : "已取消";
+              return `
+                <div class="dl-modal-item" data-dl-item-id="${esc(d.id)}">
+                  <div class="dl-modal-item-top">
+                    <div class="dl-modal-item-info">
+                      <div class="dl-modal-item-name" title="${esc(d.filename)}">${esc(d.filename)}</div>
+                      <div class="dl-modal-item-meta ${isErr ? "danger" : ""}" data-dl-item-meta="${esc(d.id)}">${esc(meta)}</div>
+                    </div>
+                    <div class="dl-modal-item-ops">
+                      ${
+                        isDl
+                          ? `<button class="btn xs" data-cancel-download="${esc(d.id)}">取消</button>`
+                          : isDone
+                            ? `<button class="btn xs primary" data-reveal-download="${esc(d.path)}">${revealInFolderLabel()}</button>`
+                            : ""
+                      }
+                    </div>
+                  </div>
+                  ${
+                    isDl
+                      ? `<div class="quota-bar"><div class="quota-fill ${hasTot ? "" : "syncing"}" data-dl-item-bar="${esc(d.id)}" style="width:${hasTot ? pct : 36}%"></div></div>`
+                      : ""
+                  }
+                </div>
+              `;
+            })
+            .join("");
+
+    return `
+      <div class="${modalBackdropCls}" id="modal-backdrop">
+        <div class="${modalBoxCls}">
+          <div class="modal-head">
+            <span>下载管理 · 保存至「下载」文件夹</span>
+            <button class="icon-op" id="btn-close-modal">${ICO.close}</button>
+          </div>
+          <div class="modal-body">
+            <div class="dl-modal-list">${rowsHtml}</div>
+          </div>
+          <div class="modal-foot">
+            ${hasFinished ? `<button class="btn" id="btn-clear-downloads">清空已完成</button>` : ""}
+            <button class="btn" id="btn-open-downloads-dir">打开下载文件夹</button>
+            <button class="btn primary" id="btn-cancel-modal">关闭</button>
+          </div>
+        </div>
+      </div>
+    `;
+  }
+
+  if (modal.kind === "update") {
+    const upd = snapshot.updateState;
+    const isBusy = upd?.status === "downloading" || upd?.status === "installing" || upd?.status === "checking";
+    const pct = Math.round((upd?.progress || 0) * 100);
+    return `
+      <div class="${modalBackdropCls}" id="modal-backdrop">
+        <div class="${modalBoxCls}">
+          <div class="modal-head">
+            <span>软件更新 · Muse Switcher</span>
+            <button class="icon-op" id="btn-close-modal">${ICO.close}</button>
+          </div>
+          <div class="modal-body">
+            <div class="field-row" style="flex-wrap:wrap">
+              <span class="badge muted">当前 v${esc(snapshot.appVersion)}</span>
+              ${
+                upd?.latestVersion
+                  ? `${ICO.arrowRight}<span class="badge ${upd.hasUpdate ? "" : "ok"}">最新 v${esc(upd.latestVersion)}</span>`
+                  : ""
+              }
+              ${upd?.assetSize ? `<span class="hint-text">安装包约 ${esc(formatBytes(upd.assetSize))}</span>` : ""}
+            </div>
+            ${upd?.releaseTitle ? `<div style="font-weight:700;font-size:14px">${esc(upd.releaseTitle)}</div>` : ""}
+            ${
+              upd?.status === "downloading" || upd?.status === "installing"
+                ? `<div class="update-banner">
+                    <div class="quota-row"><strong data-upd-progress-msg="1">${esc(upd.message || "正在自动更新…")}</strong><span data-upd-progress-pct="1">${pct}%</span></div>
+                    <div class="quota-bar"><div class="quota-fill" data-upd-progress-bar="1" style="width:${pct}%"></div></div>
+                  </div>`
+                : upd?.status === "error"
+                  ? `<div class="update-error-banner">
+                      <strong>⚠️ 自动更新失败（未重启）</strong>
+                      <div>${esc(upd.message || "网络连接中断，下载未完成")}</div>
+                      <div class="err-tip">点击下方「重试自动更新」将自动启用兼容通道重试；若网络仍受限，可点「前往 GitHub」手动下载安装包覆盖安装。</div>
+                    </div>`
+                  : `<div class="hint-text">${esc(upd?.message || "")}</div>`
+            }
+            ${
+              upd?.releaseNotes
+                ? `<div class="release-notes-box" data-no-i18n="1">${esc(pickLocalizedReleaseNotes(upd.releaseNotes, resolveLang(languagePref)))}</div>`
+                : ""
+            }
+          </div>
+          <div class="modal-foot">
+            ${
+              upd?.releaseUrl
+                ? `<button class="btn" id="btn-open-release-url">前往 GitHub</button>`
+                : ""
+            }
+            ${
+              upd?.hasUpdate && upd.downloadUrl
+                ? `<button class="btn" id="btn-dismiss-update-later" ${isBusy ? "disabled" : ""}>稍后再说</button>
+                   <button class="btn primary" id="btn-install-update-now" ${isBusy ? "disabled" : ""}>${ICO.download} ${isBusy ? "正在更新…" : upd.status === "error" ? "重试自动更新" : "立即自动更新并重启"}</button>`
+                : `<button class="btn" id="btn-modal-recheck" ${isBusy ? "disabled" : ""}>${ICO.refresh} 重新检查</button>
+                   <button class="btn primary" id="btn-cancel-modal">知道了</button>`
+            }
+          </div>
+        </div>
+      </div>
+    `;
+  }
+
+  if (modal.kind === "account") {
+    return `
+      <div class="${modalBackdropCls}" id="modal-backdrop">
+        <div class="modal-box">
+          <div class="modal-head">
+            <span>${modal.editingId ? "账号设置与 Cookie 导入" : "新增 Muse 账号"}</span>
+            <button class="icon-op" id="btn-close-modal">${ICO.close}</button>
+          </div>
+          <div class="modal-body">
+            <div class="field">
+              <label>账号名称 / 备注名（留空则自动识别邮箱）</label>
+              <input id="m-acc-alias" class="input" placeholder="例如 Muse 主号 / work@gmail.com" value="${esc(modal.alias)}" />
+            </div>
+            ${modal.editingId ? `
+            <div class="field">
+              <label>登录关联邮箱（修改后自动锁定，不会被 Muse 内绑定的收发信邮箱覆盖）</label>
+              <input id="m-acc-email" class="input" placeholder="留空则重新从 Meta 账户中心自动识别" value="${esc(modal.email)}" />
+            </div>` : ""}
+            <div class="field">
+              <label>备注说明（选填）</label>
+              <input id="m-acc-note" class="input" placeholder="如：Plus 订阅 / 备用号" value="${esc(modal.note)}" />
+            </div>
+            <div class="field">
+              <label>分组标签（选填，多个标签用逗号分隔）</label>
+              <input id="m-acc-tags" class="input" placeholder="例如：主力, 调研, 免费备用" value="${esc(modal.tags)}" />
+            </div>
+            <div class="field">
+              <label>${bi("独立代理 / 本地 VPN 节点（选填，支持 HTTP / SOCKS5 或粘贴 ip:port:user:pass）", "Per-Account Proxy / Local VPN (optional; supports HTTP / SOCKS5 or ip:port:user:pass)")}</label>
+              ${(() => {
+                const isEn = resolveLang(languagePref) === "en-US";
+                const reused: string[] = [];
+                const seen = new Set<string>(LOCAL_PROXY_PRESETS.map((p) => p.url));
+                for (const acc of snapshot.accounts) {
+                  const p = (acc.proxyUrl || "").trim();
+                  if (p && !seen.has(p)) {
+                    seen.add(p);
+                    reused.push(p);
+                  }
+                }
+                const curPx = (modal.proxyUrl || "").trim();
+                const inPresets =
+                  curPx === "" ||
+                  LOCAL_PROXY_PRESETS.some((p) => p.url === curPx) ||
+                  reused.includes(curPx);
+                const selectedVal = inPresets ? curPx : "__custom__";
+                return `
+                  <select id="m-acc-proxy-select" class="input" style="margin-bottom:6px">
+                    <option value="" ${selectedVal === "" ? "selected" : ""}>${bi("跟随系统代理 / VPN（默认）", "Follow System Proxy / VPN (Default)")}</option>
+                    ${
+                      reused.length > 0
+                        ? `<optgroup label="${bi("复用已有账号代理", "Reuse Existing Account Proxy")}">
+                             ${reused
+                               .map(
+                                 (p) =>
+                                   `<option value="${esc(p)}" ${selectedVal === p ? "selected" : ""}>${esc(maskProxyUrl(p))}</option>`
+                               )
+                               .join("")}
+                           </optgroup>`
+                        : ""
+                    }
+                    <optgroup label="${bi("常用本地代理 / VPN 端口", "Common Local VPN / Proxy Ports")}">
+                      ${LOCAL_PROXY_PRESETS.map(
+                        (p) =>
+                          `<option value="${esc(p.url)}" ${selectedVal === p.url ? "selected" : ""}>${esc(isEn ? p.labelEn : p.labelZh)}</option>`
+                      ).join("")}
+                    </optgroup>
+                    <option value="__custom__" ${selectedVal === "__custom__" ? "selected" : ""}>${bi("自定义代理地址…", "Custom Proxy URL…")}</option>
+                  </select>
+                `;
+              })()}
+              <div class="field-row">
+                <input id="m-acc-proxy" class="input" placeholder="${bi("留空跟随系统，或填 socks5://user:pass@host:port / host:port:user:pass", "Leave blank for system, or paste socks5://user:pass@host:port / host:port:user:pass")}" value="${esc(modal.proxyUrl)}" />
+                <button class="btn sm" id="btn-test-proxy">${bi("测试连接", "Test")}</button>
+              </div>
+              ${modal.proxyTestMsg ? `<div class="hint-text">${esc(modal.proxyTestMsg)}</div>` : ""}
+            </div>
+            <div class="field">
+              <label>${bi("锁定时区（选填，建议与代理/VPN 所在地区一致）", "Lock Time Zone (optional, match your VPN/proxy region)")}</label>
+              ${(() => {
+                const isEn = resolveLang(languagePref) === "en-US";
+                const curTz = (modal.timezone || "").trim();
+                const inTzPresets = COMMON_TIMEZONE_PRESETS.some((z) => z.value === curTz);
+                const selectedTz = inTzPresets ? curTz : "__custom__";
+                return `
+                  <select id="m-acc-tz-select" class="input" style="margin-bottom:${selectedTz === "__custom__" ? "6px" : "0"}">
+                    ${COMMON_TIMEZONE_PRESETS.map(
+                      (z) =>
+                        `<option value="${esc(z.value)}" ${selectedTz === z.value ? "selected" : ""}>${esc(isEn ? z.labelEn : z.labelZh)}</option>`
+                    ).join("")}
+                    <option value="__custom__" ${selectedTz === "__custom__" ? "selected" : ""}>${bi("自定义 IANA 时区…", "Custom IANA Time Zone…")}</option>
+                  </select>
+                  <input id="m-acc-tz" class="input" style="display:${selectedTz === "__custom__" ? "block" : "none"}" placeholder="${bi("输入 IANA 时区，如 America/Los_Angeles", "Enter IANA time zone, e.g. America/Los_Angeles")}" value="${esc(modal.timezone)}" />
+                `;
+              })()}
+            </div>
+            <div class="field">
+              <label>导入 Cookie（可选，支持 JSON 数组 / Netscape cookies.txt / HTTP Cookie 请求头）</label>
+              <textarea id="m-acc-cookie" class="textarea mono" rows="4" placeholder="粘贴 muse.ai（及可选 meta.com）Cookie，系统自动过滤其他域名…">${esc(modal.cookieText)}</textarea>
+              <div class="hint-text">提示：同时包含 .muse.ai 与 .meta.com Cookie 时，可自动识别真实邮箱。</div>
+            </div>
+          </div>
+          <div class="modal-foot">
+            <button class="btn" id="btn-cancel-modal">取消</button>
+            <button class="btn primary" id="btn-submit-account">${modal.editingId ? "保存修改" : "创建并打开"}</button>
+          </div>
+        </div>
+      </div>
+    `;
+  }
+
+  if (modal.kind === "quick_prompts") {
+    const prompts = snapshot.quickPrompts || [];
+    return `
+      <div class="${modalBackdropCls}" id="modal-backdrop">
+        <div class="modal-box">
+          <div class="modal-head">
+            <span>管理常用 Prompt 快捷指令</span>
+            <button class="icon-op" id="btn-close-modal">${ICO.close}</button>
+          </div>
+          <div class="modal-body">
+            <div class="prompt-manage-list">
+              ${
+                prompts.length === 0
+                  ? `<div class="hint-text">暂无常用指令，可在下方新增。</div>`
+                  : prompts
+                      .map(
+                        (qp) => `
+                          <div class="prompt-manage-item">
+                            <div style="min-width:0;flex:1">
+                              <strong style="font-size:12.5px">${esc(qp.label)}</strong>
+                              <div class="hint-text" style="white-space:nowrap;overflow:hidden;text-overflow:ellipsis">${esc(qp.content)}</div>
+                            </div>
+                            <button class="icon-op" data-edit-prompt="${esc(qp.id)}" title="编辑">${ICO.edit}</button>
+                            <button class="icon-op danger" data-delete-prompt="${esc(qp.id)}" title="删除">${ICO.trash}</button>
+                          </div>
+                        `
+                      )
+                      .join("")
+              }
+            </div>
+            <div class="divider-h"></div>
+            <div class="field">
+              <label>${modal.editingId ? "编辑指令名称" : "新增指令名称"}</label>
+              <input id="m-qp-label" class="input" placeholder="例如：翻译成英文 / 生成周报" value="${esc(modal.label)}" />
+            </div>
+            <div class="field">
+              <label>指令内容（点击胶囊填入 Muse 输入框，Shift+点击直接发送）</label>
+              <textarea id="m-qp-content" class="textarea" rows="3" placeholder="输入完整提示词…">${esc(modal.content)}</textarea>
+            </div>
+          </div>
+          <div class="modal-foot">
+            <button class="btn" id="btn-cancel-modal">关闭</button>
+            <button class="btn primary" id="btn-submit-prompt">${modal.editingId ? "保存修改" : "添加指令"}</button>
+          </div>
+        </div>
+      </div>
+    `;
+  }
+
+  if (modal.kind === "group") {
+    const isEn = resolveLang(languagePref) === "en-US";
+    const allCandidates: Array<{ key: MemberKey; label: string; tag: string }> = [
+      ...snapshot.accounts.map((a) => ({
+        key: { kind: "muse" as const, id: a.id },
+        label: a.alias,
+        tag: "Muse",
+      })),
+      ...snapshot.externalAgents.map((e) => ({
+        key: { kind: (e.kind === "openai_api" ? "api" : "cli") as MemberKind, id: e.id },
+        label: e.name,
+        tag: e.kind === "openai_api" ? "API" : "CLI",
+      })),
+    ];
+    const activeTplId = modal.templateId;
+    const activeTpl = activeTplId
+      ? GROUP_SCENARIO_TEMPLATES.find((t) => t.id === activeTplId) || null
+      : null;
+
+    return `
+      <div class="${modalBackdropCls}" id="modal-backdrop">
+        <div class="modal-box" style="width:560px">
+          <div class="modal-head">
+            <span>${modal.editingId ? bi("编辑群聊", "Edit Group") : bi("新建群聊", "Create Group")}</span>
+            <button class="icon-op" id="btn-close-modal">${ICO.close}</button>
+          </div>
+          <div class="modal-body">
+            ${
+              !modal.editingId
+                ? `<div class="field">
+                     <label>${bi("一键套用场景模板（自动配置指挥官模式、角色分工与共享原则）", "Scenario Templates (auto-sets Commander mode, roles & context)")}</label>
+                     <div class="grp-tpl-pills">
+                       ${GROUP_SCENARIO_TEMPLATES.map(
+                         (tpl) =>
+                           `<button class="chip ${modal!.kind === "group" && modal!.templateId === tpl.id ? "active" : ""}" data-modal-tpl="${esc(tpl.id)}">${esc(isEn ? tpl.nameEn : tpl.nameZh)}</button>`
+                       ).join("")}
+                     </div>
+                     ${
+                       activeTpl
+                         ? `<div class="grp-tpl-preview">${esc(isEn ? activeTpl.descEn : activeTpl.descZh)}</div>`
+                         : ""
+                     }
+                   </div>`
+                : ""
+            }
+            <div class="field">
+              <label>${bi("群聊名称", "Group Name")}</label>
+              <input id="m-grp-name" class="input" placeholder="${bi("例如：代码评审团 / Muse 讨论群", "e.g. Code Review Squad / Muse Room")}" value="${esc(modal.name)}" />
+            </div>
+            <div class="field">
+              <label>${bi("选择群成员（按勾选先后排序，#1 成员在指挥官模式下担任总指挥）", "Select Members (ordered by check sequence; #1 acts as Commander)")}</label>
+              <div class="member-check-list">
+                ${
+                  allCandidates.length === 0
+                    ? `<div class="hint-text">${bi("暂无可选账号或外部 Agent，请先添加。", "No accounts or external agents available yet.")}</div>`
+                    : allCandidates
+                        .map((c) => {
+                          const mid = memberId(c.key);
+                          const orderIdx = modal!.kind === "group" ? modal!.members.findIndex((m) => memberId(m) === mid) : -1;
+                          const checked = orderIdx >= 0;
+                          return `
+                            <label class="member-check-item ${orderIdx === 0 ? "is-commander" : ""}">
+                              <input type="checkbox" data-grp-member="${esc(mid)}" ${checked ? "checked" : ""} />
+                              <span style="flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${esc(c.label)}</span>
+                              <span class="badge muted">${c.tag}</span>
+                              ${
+                                orderIdx === 0
+                                  ? `<span class="badge member-order-badge">#1 ${bi("指挥官", "Commander")}</span>`
+                                  : checked
+                                    ? `<span class="badge muted member-order-badge">#${orderIdx + 1}</span>
+                                       <button type="button" class="btn xs ghost member-promote-btn" data-promote-member="${esc(mid)}" title="${bi("设为第 1 位（总指挥官）", "Set as #1 Commander")}">${bi("设为指挥", "Make #1")}</button>`
+                                    : ""
+                              }
+                            </label>
+                          `;
+                        })
+                        .join("")
+                }
+              </div>
+            </div>
+          </div>
+          <div class="modal-foot">
+            <button class="btn" id="btn-cancel-modal">${bi("取消", "Cancel")}</button>
+            <button class="btn primary" id="btn-submit-group">${bi("保存群聊", "Save Group")}</button>
+          </div>
+        </div>
+      </div>
+    `;
+  }
+
+  if (modal.kind === "group_share") {
+    const shareModal = modal;
+    const shareGroup = snapshot.groupChats.find((x) => x.id === shareModal.groupId);
+    const totalEligible = shareGroup
+      ? shareGroup.messages.filter((msg) => msg.content.trim() || (msg.attachments && msg.attachments.length > 0)).length
+      : 0;
+    const allScopeLabel =
+      totalEligible > MAX_SHARE_MESSAGES_ALL
+        ? bi(`最近 ${MAX_SHARE_MESSAGES_ALL} 条（共 ${totalEligible} 条）`, `Recent ${MAX_SHARE_MESSAGES_ALL} (of ${totalEligible})`)
+        : bi(`全部消息（${totalEligible}）`, `All Messages (${totalEligible})`);
+    const stats = modal.stats;
+    const truncReasons: string[] = [];
+    if (stats && stats.omittedEarlierCount > 0) {
+      truncReasons.push(
+        bi(`已省略更早的 ${stats.omittedEarlierCount} 条`, `${stats.omittedEarlierCount} earlier omitted`)
+      );
+    }
+    if (stats && stats.omittedOverflowCount > 0) {
+      truncReasons.push(
+        bi(`受 10,000px 高度上限限制省略后续 ${stats.omittedOverflowCount} 条`, `${stats.omittedOverflowCount} omitted by 10,000px height cap`)
+      );
+    }
+    const shareReady = !modal.rendering && Boolean(modal.previewDataUrl);
+    return `
+      <div class="${modalBackdropCls}" id="modal-backdrop">
+        <div class="modal-box" style="width:680px;max-height:88vh">
+          <div class="modal-head">
+            <span>${ICO.share} ${bi("导出分享长图", "Export Shareable Long Image")}</span>
+            <button class="icon-op" id="btn-close-modal">${ICO.close}</button>
+          </div>
+          <div class="modal-body" style="display:flex;flex-direction:column;gap:12px">
+            <div class="share-opts-bar">
+              <div class="seg-group">
+                <button class="seg-btn ${modal.scope === "latest_round" ? "active" : ""}" data-share-scope="latest_round">${bi("仅最后一轮", "Latest Round")}</button>
+                <button class="seg-btn ${modal.scope === "all" ? "active" : ""}" data-share-scope="all">${allScopeLabel}</button>
+              </div>
+              <div class="seg-group">
+                <button class="seg-btn ${modal.theme === "light" ? "active" : ""}" data-share-theme="light">${bi("浅色卡片", "Light")}</button>
+                <button class="seg-btn ${modal.theme === "dark" ? "active" : ""}" data-share-theme="dark">${bi("深色卡片", "Dark")}</button>
+              </div>
+              <label class="share-redact-toggle">
+                <input type="checkbox" id="share-redact-cb" ${modal.redactEmails ? "checked" : ""} />
+                <span>${bi("自动隐藏邮箱与密钥", "Redact emails & keys")}</span>
+              </label>
+            </div>
+            ${
+              stats
+                ? `<div class="share-status-banner ${stats.truncated ? "warn" : ""}">
+                     ${
+                       stats.truncated
+                         ? bi(
+                             `实际导出 ${stats.renderedCount} / ${stats.totalEligibleCount} 条消息（${truncReasons.join("，")}），长图内已标注截断说明。`,
+                             `Exported ${stats.renderedCount} of ${stats.totalEligibleCount} messages (${truncReasons.join("; ")}). Truncation is noted on the image.`
+                           )
+                         : bi(
+                             `完整包含 ${stats.renderedCount} 条消息（${modal.redactEmails ? "已隐藏邮箱与密钥" : "未脱敏"}）`,
+                             `Includes all ${stats.renderedCount} messages (${modal.redactEmails ? "redaction on" : "redaction off"})`
+                           )
+                     }
+                   </div>`
+                : ""
+            }
+            <div class="share-preview-frame">
+              ${
+                modal.rendering
+                  ? `<div class="hint-text" style="padding:40px 0;text-align:center">${bi("正在渲染高清长图…", "Rendering 2x Retina card…")}</div>`
+                  : modal.error
+                    ? `<div class="msg-err">${esc(modal.error)}</div>`
+                    : modal.previewDataUrl
+                      ? `<img src="${esc(modal.previewDataUrl)}" alt="Share Preview" class="share-preview-img" />`
+                      : ""
+              }
+            </div>
+          </div>
+          <div class="modal-foot">
+            <button class="btn" id="btn-cancel-modal">${bi("关闭", "Close")}</button>
+            <button class="btn" id="btn-share-copy-img" ${!shareReady ? "disabled" : ""}>${ICO.copy} ${bi("复制图片", "Copy Image")}</button>
+            <button class="btn primary" id="btn-share-save-img" ${!shareReady ? "disabled" : ""}>${ICO.download} ${bi("保存 PNG", "Save PNG")}</button>
+          </div>
+        </div>
+      </div>
+    `;
+  }
+
+  if (modal.kind === "image_preview") {
+    return `
+      <div class="${modalBackdropCls}" id="modal-backdrop">
+        <div class="modal-box" style="width:min(820px, 92vw);max-height:90vh">
+          <div class="modal-head">
+            <span>${ICO.image} ${esc(modal.name || bi("图片预览", "Image Preview"))}</span>
+            <button class="icon-op" id="btn-close-modal">${ICO.close}</button>
+          </div>
+          <div class="modal-body" style="display:flex;justify-content:center;align-items:center;background:var(--panel-subtle)">
+            <img src="${esc(modal.src)}" alt="${esc(modal.name)}" class="lightbox-img" />
+          </div>
+          <div class="modal-foot">
+            <button class="btn" id="btn-cancel-modal">${bi("关闭", "Close")}</button>
+            <button class="btn primary" id="btn-lightbox-save">${ICO.download} ${bi("保存图片", "Save PNG")}</button>
+          </div>
+        </div>
+      </div>
+    `;
+  }
+
+  if (modal.kind === "external_agents") {
+    const existingHtml =
+      snapshot.externalAgents.length === 0
+        ? `<div class="hint-text">尚未添加外部 API 或 CLI Agent。</div>`
+        : snapshot.externalAgents
+            .map(
+              (e) => `
+            <div class="field-row" style="padding:7px 10px;border:1px solid var(--border);border-radius:9px;background:var(--panel-subtle)">
+              <span class="badge">${e.kind === "openai_api" ? "API" : "CLI"}</span>
+              <strong style="flex:1">${esc(e.name)}</strong>
+              <span class="hint-text">${esc(e.kind === "openai_api" ? e.model : `${e.command} ${e.args.join(" ")}`)}</span>
+              <button class="icon-op danger" data-del-ext="${esc(e.id)}" title="删除">${ICO.trash}</button>
+            </div>
+          `
+            )
+            .join("");
+
+    return `
+      <div class="${modalBackdropCls}" id="modal-backdrop">
+        <div class="modal-box">
+          <div class="modal-head">
+            <span>外部 API / 本地 CLI Agent 管理</span>
+            <button class="icon-op" id="btn-close-modal">${ICO.close}</button>
+          </div>
+          <div class="modal-body">
+            <div style="display:flex;flex-direction:column;gap:6px">${existingHtml}</div>
+            <div class="divider-h"></div>
+            <div class="field-row" style="flex-wrap:wrap">
+              <span style="font-size:12px;font-weight:600">快速填充：</span>
+              <button class="btn xs" data-ext-preset="openai">OpenAI</button>
+              <button class="btn xs" data-ext-preset="deepseek">DeepSeek</button>
+              <button class="btn xs" data-ext-preset="ollama">Ollama 本地</button>
+              <button class="btn xs" data-ext-preset="claude">Claude CLI</button>
+              <button class="btn xs" data-ext-preset="codex">Codex CLI</button>
+            </div>
+            <div class="field-row">
+              <div class="field" style="flex:1">
+                <label>类型</label>
+                <select id="m-ext-kind" class="select">
+                  <option value="openai_api" ${modal.agentKind === "openai_api" ? "selected" : ""}>OpenAI 兼容 API</option>
+                  <option value="local_cli" ${modal.agentKind === "local_cli" ? "selected" : ""}>本地 CLI 工具</option>
+                </select>
+              </div>
+              <div class="field" style="flex:1">
+                <label>成员名称</label>
+                <input id="m-ext-name" class="input" value="${esc(modal.name)}" placeholder="如 DeepSeek / Claude-Code" />
+              </div>
+            </div>
+            ${
+              modal.agentKind === "openai_api"
+                ? `
+              <div class="field">
+                <label>API Base URL</label>
+                <input id="m-ext-url" class="input" value="${esc(modal.baseUrl)}" placeholder="https://api.openai.com/v1" />
+              </div>
+              <div class="field-row">
+                <div class="field" style="flex:1">
+                  <label>Model</label>
+                  <input id="m-ext-model" class="input" value="${esc(modal.model)}" placeholder="gpt-4o / deepseek-chat" />
+                </div>
+                <div class="field" style="flex:1">
+                  <label>API Key</label>
+                  <input id="m-ext-key" class="input" type="password" value="${esc(modal.apiKey)}" placeholder="sk-..." />
+                </div>
+              </div>
+            `
+                : `
+              <div class="field-row">
+                <div class="field" style="flex:1">
+                  <label>CLI 命令</label>
+                  <input id="m-ext-cmd" class="input" value="${esc(modal.command)}" placeholder="claude / codex" />
+                </div>
+                <div class="field" style="flex:1">
+                  <label>参数（空格分隔，可用 {prompt}）</label>
+                  <input id="m-ext-args" class="input" value="${esc(modal.args)}" placeholder="-p 或 exec {prompt}" />
+                </div>
+              </div>
+              <div class="field">
+                <label>工作目录（选填）</label>
+                <input id="m-ext-workdir" class="input" value="${esc(modal.workdir)}" placeholder="/path/to/project" />
+              </div>
+            `
+            }
+          </div>
+          <div class="modal-foot">
+            <button class="btn" id="btn-cancel-modal">关闭</button>
+            <button class="btn primary" id="btn-submit-ext">${ICO.plus} 添加成员</button>
+          </div>
+        </div>
+      </div>
+    `;
+  }
+
+  if (modal.kind === "group_knowledge") {
+    const gkModal = modal;
+    const g = snapshot.groupChats.find((x) => x.id === gkModal.groupId) || getActiveGroup();
+    const tabContent =
+      gkModal.tab === "context"
+        ? `
+          <div class="field">
+            <label>共享背景上下文（自动同步给所有群成员）</label>
+            <textarea id="m-gk-ctx" class="textarea" rows="8" placeholder="输入项目背景、目标约束或已沉淀的讨论结论…">${esc(gkModal.sharedContext)}</textarea>
+          </div>
+        `
+        : gkModal.tab === "skills"
+          ? `
+            <div class="field-row" style="flex-wrap:wrap">
+              <span style="font-size:12px;font-weight:600">从全局 Skill 库一键引入：</span>
+              ${snapshot.skills
+                .map((sk) => {
+                  const added = gkModal.sharedSkills.some((s) => s.name === sk.name);
+                  return `<button class="btn xs" data-gk-import-skill="${esc(sk.id)}" ${added ? "disabled" : ""}>${added ? "✓" : "+"} ${esc(sk.name)}</button>`;
+                })
+                .join("")}
+            </div>
+            <div style="display:flex;flex-direction:column;gap:8px">
+              ${
+                gkModal.sharedSkills.length === 0
+                  ? `<div class="hint-text">当前群聊暂未挂载技能，点击上方按钮从 Skill 库引入。</div>`
+                  : gkModal.sharedSkills
+                      .map(
+                        (s, idx) => `
+                      <div class="panel-card" style="padding:11px">
+                        <div class="panel-card-head">
+                          <label class="field-row">
+                            <input type="checkbox" class="switch" data-gk-toggle-skill="${idx}" ${s.enabled ? "checked" : ""} />
+                            <strong>${esc(s.name)}</strong>
+                          </label>
+                          <button class="icon-op danger" data-gk-del-skill="${idx}" title="移除">${ICO.trash}</button>
+                        </div>
+                        <div class="hint-text">${esc(s.content.slice(0, 140))}</div>
+                      </div>
+                    `
+                      )
+                      .join("")
+              }
+            </div>
+          `
+          : `
+            <div style="display:flex;flex-direction:column;gap:8px">
+              ${(g?.members || [])
+                .map((m) => {
+                  const mid = memberId(m);
+                  return `
+                    <div class="field">
+                      <label>${esc(resolveMemberName(m))}</label>
+                      <input class="input" data-gk-role="${esc(mid)}" placeholder="例如：资深架构师 / 安全审计官 / 产品经理" value="${esc(gkModal.memberRoles[mid] || "")}" />
+                    </div>
+                  `;
+                })
+                .join("")}
+            </div>
+          `;
+
+    return `
+      <div class="${modalBackdropCls}" id="modal-backdrop">
+        <div class="modal-box">
+          <div class="modal-head">
+            <span>群聊知识库、技能与角色</span>
+            <button class="icon-op" id="btn-close-modal">${ICO.close}</button>
+          </div>
+          <div class="modal-body">
+            <div class="tabs-row">
+              <button class="btn sm ${gkModal.tab === "context" ? "primary" : ""}" data-gk-tab="context">共享上下文</button>
+              <button class="btn sm ${gkModal.tab === "skills" ? "primary" : ""}" data-gk-tab="skills">群聊技能 (${gkModal.sharedSkills.filter((s) => s.enabled).length})</button>
+              <button class="btn sm ${gkModal.tab === "roles" ? "primary" : ""}" data-gk-tab="roles">成员角色</button>
+            </div>
+            ${tabContent}
+          </div>
+          <div class="modal-foot">
+            <button class="btn" id="btn-cancel-modal">取消</button>
+            <button class="btn primary" id="btn-submit-gk">保存配置</button>
+          </div>
+        </div>
+      </div>
+    `;
+  }
+
+  if (modal.kind === "skill_editor") {
+    return `
+      <div class="${modalBackdropCls}" id="modal-backdrop">
+        <div class="modal-box">
+          <div class="modal-head">
+            <span>${modal.editingId ? "编辑 Skill" : "新建自定义 Skill"}</span>
+            <button class="icon-op" id="btn-close-modal">${ICO.close}</button>
+          </div>
+          <div class="modal-body">
+            <div class="field-row">
+              <div class="field" style="flex:1">
+                <label>技能名称</label>
+                <input id="m-sk-name" class="input" placeholder="如：代码安全审查" value="${esc(modal.name)}" />
+              </div>
+              <div class="field" style="flex:1">
+                <label>Slash 触发词 (/slug)</label>
+                <input id="m-sk-slug" class="input" placeholder="如：sec-review" value="${esc(modal.slug)}" />
+              </div>
+            </div>
+            <div class="field-row">
+              <div class="field" style="flex:1">
+                <label>分类</label>
+                <input id="m-sk-cat" class="input" placeholder="工程 / 调研 / 写作" value="${esc(modal.category)}" />
+              </div>
+              <div class="field" style="flex:1">
+                <label>生效范围</label>
+                <select id="m-sk-scope" class="select">
+                  <option value="global" ${modal.scope === "global" ? "selected" : ""}>全局（Muse 对话 + 群聊）</option>
+                  <option value="muse_chat" ${modal.scope === "muse_chat" ? "selected" : ""}>仅 Muse 对话</option>
+                  <option value="group_chat" ${modal.scope === "group_chat" ? "selected" : ""}>仅群聊</option>
+                </select>
+              </div>
+            </div>
+            <div class="field">
+              <label>简短描述</label>
+              <input id="m-sk-desc" class="input" value="${esc(modal.description)}" placeholder="一句话说明这个技能做什么" />
+            </div>
+            <div class="field">
+              <label>技能指令正文（支持 {{input}} 占位符）</label>
+              <textarea id="m-sk-content" class="textarea" rows="6" placeholder="输入详细的提示词或工作流指令…">${esc(modal.content)}</textarea>
+            </div>
+          </div>
+          <div class="modal-foot">
+            <button class="btn" id="btn-cancel-modal">取消</button>
+            <button class="btn primary" id="btn-submit-skill">保存 Skill</button>
+          </div>
+        </div>
+      </div>
+    `;
+  }
+
+  if (modal.kind === "plugin_install") {
+    return `
+      <div class="${modalBackdropCls}" id="modal-backdrop">
+        <div class="modal-box">
+          <div class="modal-head">
+            <span>安装自定义 Muse 插件（JSON 清单）</span>
+            <button class="icon-op" id="btn-close-modal">${ICO.close}</button>
+          </div>
+          <div class="modal-body">
+            <div class="field-row">
+              <span class="hint-text" style="flex:1">支持声明 <code>customCss</code>、<code>slashCommands</code>、<code>webhooks</code> 与 <code>bundledSkills</code>。</span>
+              <button class="btn xs" id="btn-fill-sample-plugin">填入示例插件</button>
+            </div>
+            <textarea id="m-pl-json" class="textarea mono" rows="13" placeholder="粘贴插件清单 JSON…">${esc(modal.rawJson)}</textarea>
+          </div>
+          <div class="modal-foot">
+            <button class="btn" id="btn-cancel-modal">取消</button>
+            <button class="btn primary" id="btn-submit-plugin">验证并安装</button>
+          </div>
+        </div>
+      </div>
+    `;
+  }
+
+  if (modal.kind === "plugin_config") {
+    const pcModal = modal;
+    const pl = snapshot.plugins.find((p) => p.id === pcModal.pluginId);
+    return `
+      <div class="${modalBackdropCls}" id="modal-backdrop">
+        <div class="modal-box">
+          <div class="modal-head">
+            <span>配置插件：${esc(pl?.name || pcModal.pluginId)}</span>
+            <button class="icon-op" id="btn-close-modal">${ICO.close}</button>
+          </div>
+          <div class="modal-body">
+            ${
+              pcModal.pluginId === "builtin-auto-approve"
+                ? `
+              <div class="field">
+                <label class="field-row" style="justify-content:space-between;cursor:pointer">
+                  <span>
+                    <strong>${bi("优先点击「总是允许 / 始终允许」", "Prefer 'Always Allow'")}</strong>
+                    <span class="hint-text" style="display:block;font-weight:400">${bi("如弹窗同时出现「允许一次」与「总是允许此站点」，优先点「总是允许」避免反复弹窗", "Click 'Always allow this site' instead of 'Allow once' when available")}</span>
+                  </span>
+                  <input type="checkbox" class="switch" id="m-pc-prefer-always" ${pcModal.preferAlwaysAllow ? "checked" : ""} />
+                </label>
+              </div>
+              <div class="field">
+                <label class="field-row" style="justify-content:space-between;cursor:pointer">
+                  <span>
+                    <strong>${bi("自动允许全部工具与联网权限", "Auto-allow all tool & connection permissions")}</strong>
+                    <span class="hint-text" style="display:block;font-weight:400">${bi("跳过常规关键词过滤（适合直接连接、工具执行等全自动场景；仍保留账号登出/支付/改密底线）", "Skip generic keyword filter for tool/connection prompts (keeps logout/payment/password guard)")}</span>
+                  </span>
+                  <input type="checkbox" class="switch" id="m-pc-allow-all" ${pcModal.allowAllPermissions ? "checked" : ""} />
+                </label>
+              </div>
+              <div class="field">
+                <label>点击冷却时间（毫秒）</label>
+                <input id="m-pc-cooldown" class="input" type="number" value="${pcModal.cooldownMs}" />
+              </div>
+              <div class="field">
+                <label>额外拦截高危关键词（逗号分隔，命中则绝不自动点击）</label>
+                <input id="m-pc-danger" class="input" value="${esc(pcModal.extraDanger)}" placeholder="例如：drop table, 生产环境, 格式化" />
+              </div>
+            `
+                : pcModal.pluginId === "builtin-quota-keepalive"
+                  ? `
+              <div class="field">
+                <label>后台巡检间隔（分钟，0 为仅手动）</label>
+                <input id="m-pc-interval" class="input" type="number" min="0" max="120" value="${pcModal.intervalMins}" />
+              </div>
+            `
+                  : `
+              <div class="field">
+                <label>注入到 Muse 页面的自定义 CSS</label>
+                <textarea id="m-pc-css" class="textarea mono" rows="8">${esc(pcModal.customCss)}</textarea>
+              </div>
+            `
+            }
+          </div>
+          <div class="modal-foot">
+            <button class="btn" id="btn-cancel-modal">取消</button>
+            <button class="btn primary" id="btn-submit-plugin-cfg">保存配置</button>
+          </div>
+        </div>
+      </div>
+    `;
+  }
+
+  if (modal.kind === "tasks") {
+    const rows = modal.items
+      .map(
+        (it) => `
+          <div class="panel-card" style="padding:10px 12px">
+            <div class="panel-card-head" style="margin-bottom:0">
+              <div style="min-width:0">
+                <div class="panel-card-title" style="font-size:13px">
+                  <span class="badge">${esc(it.accountAlias)}</span>
+                  <span>${esc(it.title)}</span>
+                </div>
+                <div class="panel-card-desc">${esc(it.schedule)} · ${esc(it.status)}</div>
+              </div>
+              <button class="btn xs" data-task-open-acc="${esc(it.accountId)}">${t("tasksOpenAccount", languagePref)}</button>
+            </div>
+          </div>
+        `
+      )
+      .join("");
+    return `
+      <div class="${modalBackdropCls}" id="modal-backdrop">
+        <div class="modal-box" style="max-width:560px">
+          <div class="modal-head">
+            <span>${ICO.calendar} ${t("tasksTitle", languagePref)}</span>
+            <button class="icon-op" id="btn-close-modal">${ICO.close}</button>
+          </div>
+          <div class="modal-body" style="max-height:420px;overflow-y:auto">
+            ${
+              modal.loading
+                ? `<div class="hint-text" style="padding:20px 0;text-align:center">${bi("正在扫描已预热账号的定时任务…", "Scanning warm accounts for scheduled tasks…")}</div>`
+                : rows || `<div class="hint-text" style="padding:20px 0;text-align:center">${t("tasksEmpty", languagePref)}</div>`
+            }
+          </div>
+          <div class="modal-foot">
+            <button class="btn" id="btn-tasks-rescan" ${modal.loading ? "disabled" : ""}>${ICO.refresh} ${t("tasksRefresh", languagePref)}</button>
+            <button class="btn primary" id="btn-cancel-modal">${bi("关闭", "Close")}</button>
+          </div>
+        </div>
+      </div>
+    `;
+  }
+
+  if (modal.kind === "command_palette") {
+    const q = modal.query.trim().toLowerCase();
+    const accHits = snapshot.accounts.filter(
+      (a) => !q || a.alias.toLowerCase().includes(q) || (a.email || "").toLowerCase().includes(q)
+    );
+    const actions: Array<{ id: string; label: string; hint: string }> = [
+      { id: "mini", label: t("cmdMiniToggle", languagePref), hint: `${modKeyLabel()}M` },
+      { id: "tasks", label: t("cmdTasksOpen", languagePref), hint: "" },
+      { id: "best", label: t("cmdBestQuota", languagePref), hint: "" },
+      { id: "handoff", label: t("cmdHandoff", languagePref), hint: "" },
+      { id: "relay", label: t("cmdRelay", languagePref), hint: "" },
+      { id: "zoom_in", label: t("cmdZoomIn", languagePref), hint: `${modKeyLabel()}+` },
+      { id: "zoom_out", label: t("cmdZoomOut", languagePref), hint: `${modKeyLabel()}-` },
+      { id: "zoom_reset", label: t("cmdZoomReset", languagePref), hint: `${modKeyLabel()}0` },
+      { id: "theme", label: t("cmdTheme", languagePref), hint: "" },
+      { id: "lang", label: t("cmdLang", languagePref), hint: "" },
+      ...(privacyPin ? [{ id: "lock", label: t("cmdLock", languagePref), hint: "" }] : []),
+    ].filter((a) => !q || a.label.toLowerCase().includes(q) || a.id.includes(q));
+    const promptHits = (snapshot.quickPrompts || []).filter(
+      (p) => !q || p.label.toLowerCase().includes(q) || p.content.toLowerCase().includes(q)
+    );
+    const hasAny = accHits.length > 0 || actions.length > 0 || promptHits.length > 0;
+    return `
+      <div class="${modalBackdropCls}" id="modal-backdrop">
+        <div class="modal-box" style="max-width:520px">
+          <div class="modal-head">
+            <span>${ICO.search} ${t("cmdTitle", languagePref)}</span>
+            <button class="icon-op" id="btn-close-modal">${ICO.close}</button>
+          </div>
+          <div class="modal-body">
+            <input id="cmd-palette-input" class="input" placeholder="${t("cmdPlaceholder", languagePref)}" value="${esc(modal.query)}" autofocus />
+            <div class="cmd-list">
+              ${
+                !hasAny
+                  ? `<div class="hint-text" style="padding:18px 8px;text-align:center">${t("cmdEmpty", languagePref)}</div>`
+                  : `
+                ${
+                  accHits.length > 0
+                    ? `<div class="cmd-section-label">${t("cmdSectionAccounts", languagePref)}</div>` +
+                      accHits
+                        .map(
+                          (a, i) => `
+                        <button class="cmd-item ${i === 0 ? "active" : ""}" data-cmd-acc="${esc(a.id)}">
+                          <span>${esc(a.alias)}</span>
+                          <span class="cmd-item-sub">${esc(a.email || a.quotaText || "")}</span>
+                        </button>
+                      `
+                        )
+                        .join("")
+                    : ""
+                }
+                ${
+                  actions.length > 0
+                    ? `<div class="cmd-section-label">${t("cmdSectionActions", languagePref)}</div>` +
+                      actions
+                        .map(
+                          (act) => `
+                        <button class="cmd-item" data-cmd-action="${esc(act.id)}">
+                          <span>${esc(act.label)}</span>
+                          <span class="cmd-item-sub">${esc(act.hint)}</span>
+                        </button>
+                      `
+                        )
+                        .join("")
+                    : ""
+                }
+                ${
+                  promptHits.length > 0
+                    ? `<div class="cmd-section-label">${t("cmdSectionPrompts", languagePref)}</div>` +
+                      promptHits
+                        .map(
+                          (p) => `
+                        <button class="cmd-item" data-cmd-prompt="${esc(p.id)}">
+                          <span>${esc(p.label)}</span>
+                          <span class="cmd-item-sub">${esc(p.content.slice(0, 36))}</span>
+                        </button>
+                      `
+                        )
+                        .join("")
+                    : ""
+                }
+              `
+              }
+            </div>
+          </div>
+        </div>
+      </div>
+    `;
+  }
+
+  if (modal.kind === "pin_setup") {
+    return `
+      <div class="${modalBackdropCls}" id="modal-backdrop">
+        <div class="modal-box" style="max-width:380px">
+          <div class="modal-head">
+            <span>${ICO.lock} ${t("settingsPinTitle", languagePref)}</span>
+            <button class="icon-op" id="btn-close-modal">${ICO.close}</button>
+          </div>
+          <div class="modal-body">
+            <div class="field">
+              <label>${bi("输入 4–8 位数字 PIN 码", "Enter 4–8 digit PIN")}</label>
+              <input id="m-pin-1" class="input" type="password" inputmode="numeric" maxlength="8" value="${esc(modal.pin1)}" placeholder="••••" />
+            </div>
+            <div class="field">
+              <label>${bi("再次确认 PIN 码", "Confirm PIN")}</label>
+              <input id="m-pin-2" class="input" type="password" inputmode="numeric" maxlength="8" value="${esc(modal.pin2)}" placeholder="••••" />
+            </div>
+            ${modal.error ? `<div class="notice-bar error" style="margin:0">${esc(modal.error)}</div>` : ""}
+          </div>
+          <div class="modal-foot">
+            <button class="btn" id="btn-cancel-modal">${bi("取消", "Cancel")}</button>
+            <button class="btn primary" id="btn-submit-pin">${bi("保存 PIN", "Save PIN")}</button>
+          </div>
+        </div>
+      </div>
+    `;
+  }
+
+  if (modal.kind === "muse_code_provider") {
+    const m = modal;
+    const presetButtons = MUSE_CODE_PRESETS.map(
+      (p) => `
+        <button class="btn xs ${m.preset === p.preset ? "primary" : ""}" data-mc-m-preset="${esc(p.preset)}">
+          ${esc(bi(p.labelZh, p.labelEn))}
+        </button>
+      `
+    ).join("");
+    const modelChips = m.availableModels.slice(0, 18).map(
+      (mid) => `
+        <button class="btn xs ${m.model === mid ? "primary" : ""}" data-mc-pick-model="${esc(mid)}" style="font-family:var(--mono);font-size:11px">
+          ${esc(mid)}
+        </button>
+      `
+    ).join("");
+    return `
+      <div class="${modalBackdropCls}" id="modal-backdrop">
+        <div class="${modalBoxCls}" style="max-width:580px">
+          <div class="modal-head">
+            <span>${modal.editingId ? bi("编辑 Muse Code 供应商", "Edit Muse Code Provider") : bi("新增 Muse Code 供应商", "Add Muse Code Provider")}</span>
+            <button class="icon-op" id="btn-close-modal">${ICO.close}</button>
+          </div>
+          <div class="modal-body">
+            <div class="field">
+              <label>${bi("预设模板", "Preset Template")}</label>
+              <div class="row" style="gap:6px;flex-wrap:wrap">${presetButtons}</div>
+              ${(() => {
+                const curPreset = MUSE_CODE_PRESETS.find((x) => x.preset === m.preset);
+                return curPreset
+                  ? `<div class="hint-text" style="margin-top:6px;line-height:1.45">${esc(bi(curPreset.hintZh, curPreset.hintEn))}</div>`
+                  : "";
+              })()}
+            </div>
+            <div class="field">
+              <label>${bi("供应商名称", "Provider Name")}</label>
+              <input id="m-mc-name" class="input" value="${esc(modal.name)}" placeholder="OpenRouter / Gemini / Magpie" />
+            </div>
+            <div class="field">
+              <label>Base URL</label>
+              <input id="m-mc-url" class="input" value="${esc(modal.baseUrl)}" placeholder="https://openrouter.ai/api/v1" />
+            </div>
+            <div class="field">
+              <label>${bi("鉴权模式", "Auth Mode")}</label>
+              <select id="m-mc-auth" class="input">
+                <option value="bearer" ${modal.authMode === "bearer" ? "selected" : ""}>${bi("Bearer API Key（云端 API / 中转站）", "Bearer API Key (Cloud API / Relay)")}</option>
+                <option value="none" ${modal.authMode === "none" ? "selected" : ""}>${bi("无鉴权 none（本地 Magpie / Ollama / 本地网关）", "No Auth - none (Local Magpie / Ollama)")}</option>
+              </select>
+            </div>
+            ${
+              modal.authMode === "bearer"
+                ? `
+              <div class="field">
+                <label>API Key <span class="hint-text" style="font-weight:400">(${bi("留空则写入 auth: bearer，读取终端环境变量 META_API_KEY", "Leave empty to write auth: bearer and use META_API_KEY env")})</span></label>
+                <input id="m-mc-key" class="input" type="password" value="${esc(modal.apiKey)}" placeholder="sk-..." />
+              </div>
+            `
+                : ""
+            }
+            <div class="field">
+              <div class="row" style="justify-content:space-between;align-items:center">
+                <label style="margin:0">${bi("默认模型（可选）", "Default Model (Optional)")}</label>
+                <button class="btn xs" id="btn-mc-modal-test" ${modal.testing ? "disabled" : ""}>
+                  ${ICO.zap} ${modal.testing ? bi("测速中…", "Testing…") : bi("测速并拉取模型列表", "Test & Fetch Models")}
+                </button>
+              </div>
+              <input id="m-mc-model" class="input" value="${esc(modal.model)}" placeholder="google/gemini-2.5-pro / gpt-4.1 / deepseek-chat" />
+              ${
+                modal.testResult
+                  ? `<div class="notice-bar ${modal.testResult.ok ? "" : "error"}" style="margin:6px 0 0">${esc(modal.testResult.message)}</div>`
+                  : ""
+              }
+              ${
+                modelChips
+                  ? `<div class="row" style="gap:5px;flex-wrap:wrap;margin-top:8px;max-height:110px;overflow:auto">${modelChips}</div>`
+                  : ""
+              }
+            </div>
+          </div>
+          <div class="modal-foot">
+            <button class="btn" id="btn-cancel-modal">${bi("取消", "Cancel")}</button>
+            <button class="btn primary" id="btn-submit-mc-provider">${bi("保存供应商", "Save Provider")}</button>
+          </div>
+        </div>
+      </div>
+    `;
+  }
+
+  return "";
+}
+
+function renderLockScreen(): string {
+  if (!appLocked || !privacyPin) return "";
+  return `
+    <div class="lock-overlay">
+      <div class="lock-card">
+        <div class="lock-icon">${ICO.lock}</div>
+        <h2 style="font-size:17px;font-weight:750;margin:0">${t("lockHeading", languagePref)}</h2>
+        <p class="hint-text" style="margin:0">${t("lockSub", languagePref)}</p>
+        <input id="lock-pin-input" class="input" type="password" inputmode="numeric" maxlength="8" placeholder="${t("lockPlaceholder", languagePref)}" style="text-align:center;letter-spacing:0.25em;font-size:16px" autofocus />
+        ${lockError ? `<div class="notice-bar error" style="width:100%;margin:0">${esc(lockError)}</div>` : ""}
+        <button class="btn primary" id="btn-unlock-pin" style="width:100%;justify-content:center">${t("lockUnlock", languagePref)}</button>
+      </div>
+    </div>
+  `;
+}
+
+function render(): void {
+  applyTheme();
+  applyDynamicAvatarAccent();
+  const root = document.getElementById("app");
+  if (!root || !snapshot) return;
+
+  const curNotice = snapshot.notice || null;
+  if (curNotice !== lastSeenSnapshotNotice) {
+    lastSeenSnapshotNotice = curNotice;
+    if (snapshotNoticeTimer !== null) {
+      window.clearTimeout(snapshotNoticeTimer);
+      snapshotNoticeTimer = null;
+    }
+    if (curNotice) {
+      if (dismissedSnapshotNotice === curNotice) {
+        dismissedSnapshotNotice = null;
+      }
+      snapshotNoticeTimer = window.setTimeout(() => {
+        snapshotNoticeTimer = null;
+        if (snapshot?.notice === curNotice) {
+          dismissedSnapshotNotice = curNotice;
+          render();
+        }
+      }, 5000);
+    } else {
+      dismissedSnapshotNotice = null;
+    }
+  }
+
+  if (appLocked && privacyPin) {
+    const existingPin = document.getElementById("lock-pin-input") as HTMLInputElement | null;
+    const savedPinVal = existingPin?.value || "";
+    const wasFocused = document.activeElement === existingPin;
+    lastRenderedShellHtml = "";
+    void api.setModalOpen(true);
+    root.innerHTML = renderLockScreen();
+    const inp = document.getElementById("lock-pin-input") as HTMLInputElement | null;
+    if (inp && savedPinVal) inp.value = savedPinVal;
+    const tryUnlock = () => {
+      if ((inp?.value || "").trim() === privacyPin) {
+        appLocked = false;
+        lockError = "";
+        void api.setModalOpen(Boolean(modal));
+        render();
+      } else {
+        lockError = t("lockWrong", languagePref);
+        if (inp) inp.value = "";
+        render();
+      }
+    };
+    document.getElementById("btn-unlock-pin")?.addEventListener("click", tryUnlock);
+    inp?.addEventListener("keydown", (e) => {
+      if (e.key === "Enter") tryUnlock();
+    });
+    if (wasFocused || !existingPin) inp?.focus();
+    return;
+  }
+
+  const prevSidebarScroll = document.querySelector(".sidebar-body")?.scrollTop ?? 0;
+  const prevStageScroll = document.querySelector(".stage-body")?.scrollTop ?? 0;
+  const prevModalScroll = document.querySelector(".modal-body")?.scrollTop ?? 0;
+
+  let stageHtml = "";
+  if (miniMode) stageHtml = `<main class="stage"></main>`;
+  else if (snapshot.activeSection === "accounts") stageHtml = renderAccountsStage();
+  else if (snapshot.activeSection === "groups") stageHtml = renderGroupStage();
+  else if (snapshot.activeSection === "skills_plugins") stageHtml = renderSkillsPluginsStage();
+  else if (snapshot.activeSection === "muse_code") stageHtml = renderMuseCodeStage();
+  else if (snapshot.activeSection === "usage") stageHtml = renderUsageStage();
+  else if (snapshot.activeSection === "sync") stageHtml = renderSyncStage();
+  else stageHtml = renderSettingsStage();
+
+  const showFloatingNotice = sectionHasSidebar(snapshot.activeSection) && (sidebarCollapsed || miniMode);
+  const floatingNoticeHtml = showFloatingNotice
+    ? (() => {
+        const inner = renderSubViewNotice();
+        return inner ? `<div class="floating-topbar-notice">${inner}</div>` : "";
+      })()
+    : "";
+
+  const nextHtml = `
+    <div class="app-frame">
+      ${renderTopBar()}
+      ${floatingNoticeHtml}
+      <div class="workspace">
+        ${miniMode ? "" : renderSidebar()}
+        ${stageHtml}
+      </div>
+    </div>
+    ${renderModal()}
+  `;
+  const resolvedLang = resolveLang(languagePref);
+  document.documentElement.lang = resolvedLang;
+  if (nextHtml === lastRenderedShellHtml && resolvedLang === lastRenderedShellLang) {
+    return;
+  }
+
+  // Fast-path: surgical #chat-feed-only update during group chat streaming so #group-input
+  // NEVER loses focus or cancels Chinese IME composition.
+  const FEED_START_MARK = "<!--MUSE_CHAT_FEED_START-->";
+  const FEED_END_MARK = "<!--MUSE_CHAT_FEED_END-->";
+  const feedStartIdx = nextHtml.indexOf(FEED_START_MARK);
+  const feedEndIdx = feedStartIdx >= 0 ? nextHtml.indexOf(FEED_END_MARK, feedStartIdx) : -1;
+  const hasFeedMarkers = feedStartIdx >= 0 && feedEndIdx > feedStartIdx && !modal;
+  const nextFeedHtml = hasFeedMarkers
+    ? nextHtml.slice(feedStartIdx + FEED_START_MARK.length, feedEndIdx)
+    : "";
+  const nextShellNoFeed = hasFeedMarkers
+    ? nextHtml.slice(0, feedStartIdx) + "<!--MUSE_CHAT_FEED-->" + nextHtml.slice(feedEndIdx + FEED_END_MARK.length)
+    : "";
+
+  const patchExistingFeedOnly = (): boolean => {
+    const existingFeed = document.getElementById("chat-feed");
+    if (!hasFeedMarkers || !existingFeed) return false;
+    const activeGid = snapshot?.activeGroupId || "";
+    if (existingFeed.dataset.groupId !== activeGid) return false;
+    if (nextFeedHtml !== lastRenderedGroupFeedHtml) {
+      const wasNearBottom =
+        existingFeed.scrollHeight - existingFeed.scrollTop - existingFeed.clientHeight < 96;
+      const prevFeedTop = existingFeed.scrollTop;
+      existingFeed.innerHTML = nextFeedHtml;
+      if (resolvedLang === "en-US") {
+        applyEnglishDomPass(existingFeed);
+      }
+      bindGroupFeedEvents();
+      if (wasNearBottom) existingFeed.scrollTop = existingFeed.scrollHeight;
+      else existingFeed.scrollTop = prevFeedTop;
+      lastRenderedGroupFeedHtml = nextFeedHtml;
+    }
+    return true;
+  };
+
+  if (
+    hasFeedMarkers &&
+    nextShellNoFeed === lastRenderedGroupShellNoFeed &&
+    resolvedLang === lastRenderedShellLang &&
+    patchExistingFeedOnly()
+  ) {
+    lastRenderedShellHtml = nextHtml;
+    return;
+  }
+
+  // Never tear down the DOM while the user is actively composing CJK/IME text in any input/textarea
+  const curActiveEl = document.activeElement as HTMLInputElement | HTMLTextAreaElement | null;
+  const isEditingInput = Boolean(
+    curActiveEl &&
+      (curActiveEl.tagName === "TEXTAREA" || curActiveEl.tagName === "INPUT") &&
+      root.contains(curActiveEl)
+  );
+  if (isImeComposing && isEditingInput) {
+    if (hasFeedMarkers) patchExistingFeedOnly();
+    pendingRenderAfterIme = true;
+    return;
+  }
+
+  // Preserve active input/textarea focus + cursor selection + smart feed scroll across full shell re-renders
+  const focusId = isEditingInput && curActiveEl?.id ? curActiveEl.id : null;
+  const focusSelStart =
+    focusId && typeof curActiveEl?.selectionStart === "number" ? curActiveEl.selectionStart : null;
+  const focusSelEnd =
+    focusId && typeof curActiveEl?.selectionEnd === "number" ? curActiveEl.selectionEnd : null;
+  const prevFeedEl = document.getElementById("chat-feed");
+  const prevFeedGroupId = prevFeedEl?.dataset.groupId || "";
+  const prevFeedScroll = prevFeedEl?.scrollTop ?? 0;
+  const prevFeedWasNearBottom =
+    !prevFeedEl || prevFeedEl.scrollHeight - prevFeedEl.scrollTop - prevFeedEl.clientHeight < 96;
+
+  lastRenderedShellHtml = nextHtml;
+  lastRenderedShellLang = resolvedLang;
+  lastRenderedGroupFeedHtml = hasFeedMarkers ? nextFeedHtml : "";
+  lastRenderedGroupShellNoFeed = hasFeedMarkers ? nextShellNoFeed : "";
+  root.innerHTML = nextHtml;
+  modalNeedsAnim = false;
+  if (resolvedLang === "en-US") {
+    applyEnglishDomPass(root);
+  }
+
+  bindEvents();
+
+  const nextSidebar = document.querySelector(".sidebar-body");
+  if (nextSidebar && prevSidebarScroll > 0) nextSidebar.scrollTop = prevSidebarScroll;
+  const nextStage = document.querySelector(".stage-body");
+  if (nextStage && prevStageScroll > 0) nextStage.scrollTop = prevStageScroll;
+  const nextModal = document.querySelector(".modal-body");
+  if (nextModal && prevModalScroll > 0) nextModal.scrollTop = prevModalScroll;
+  const feed = document.getElementById("chat-feed");
+  if (feed) {
+    if (prevFeedGroupId && feed.dataset.groupId === prevFeedGroupId && !prevFeedWasNearBottom) {
+      feed.scrollTop = prevFeedScroll;
+    } else {
+      feed.scrollTop = feed.scrollHeight;
+    }
+  }
+
+  if (focusId) {
+    const restored = document.getElementById(focusId) as HTMLInputElement | HTMLTextAreaElement | null;
+    if (restored && !restored.disabled) {
+      restored.focus({ preventScroll: true });
+      if (focusSelStart !== null && focusSelEnd !== null) {
+        try {
+          const maxLen = restored.value.length;
+          restored.setSelectionRange(Math.min(focusSelStart, maxLen), Math.min(focusSelEnd, maxLen));
+        } catch {
+          // ignore input types that don't support setSelectionRange
+        }
+      }
+    }
+  }
+}
+
+// ------------------------------------------------------------------ Event Binding
+
+function openAddAccountModal(): Promise<void> {
+  return openModal({
+    kind: "account",
+    editingId: null,
+    alias: "",
+    email: "",
+    note: "",
+    tags: "",
+    proxyUrl: "",
+    timezone: "",
+    cookieText: "",
+    proxyTestMsg: "",
+  });
+}
+
+function openCreateGroupModal(template?: GroupScenarioTemplate): Promise<void> {
+  const isEn = resolveLang(languagePref) === "en-US";
+  const defaultMembers: MemberKey[] = [
+    ...(snapshot?.accounts.slice(0, 3).map((a) => ({ kind: "muse" as const, id: a.id })) || []),
+    ...(snapshot?.externalAgents.slice(0, 2).map((e) => ({
+      kind: (e.kind === "openai_api" ? "api" : "cli") as MemberKind,
+      id: e.id,
+    })) || []),
+  ].slice(0, template ? 3 : 2);
+  return openModal({
+    kind: "group",
+    editingId: null,
+    name: template ? (isEn ? template.nameEn : template.nameZh) : "",
+    members: defaultMembers,
+    templateId: template?.id || null,
+    workflowMode: template?.workflowMode,
+    sharedContext: template?.sharedContext,
+  });
+}
+
+async function refreshGroupSharePreview(): Promise<void> {
+  if (!modal || modal.kind !== "group_share" || !snapshot) return;
+  const currentModal = modal;
+  const g = snapshot.groupChats.find((x) => x.id === currentModal.groupId);
+  if (!g) return;
+  const reqSeq = (currentModal.renderSeq || 0) + 1;
+  currentModal.renderSeq = reqSeq;
+  const reqSnapshot = {
+    renderSeq: reqSeq,
+    scope: currentModal.scope,
+    theme: currentModal.theme,
+    redactEmails: currentModal.redactEmails,
+  };
+  // Invalidate any stale preview immediately so Save/Copy cannot export outdated options (e.g. unredacted image)
+  currentModal.previewDataUrl = "";
+  currentModal.stats = null;
+  currentModal.rendering = true;
+  currentModal.error = "";
+  render();
+  try {
+    const result = await renderGroupShareCard({
+      group: g,
+      scope: reqSnapshot.scope,
+      theme: reqSnapshot.theme,
+      redactEmails: reqSnapshot.redactEmails,
+    });
+    if (
+      modal !== currentModal ||
+      !isSharePreviewCommitValid(reqSnapshot, {
+        renderSeq: currentModal.renderSeq,
+        scope: currentModal.scope,
+        theme: currentModal.theme,
+        redactEmails: currentModal.redactEmails,
+      })
+    ) {
+      return;
+    }
+    currentModal.previewDataUrl = result.dataUrl;
+    currentModal.stats = result;
+    currentModal.rendering = false;
+    render();
+  } catch (err) {
+    if (
+      modal !== currentModal ||
+      !isSharePreviewCommitValid(reqSnapshot, {
+        renderSeq: currentModal.renderSeq,
+        scope: currentModal.scope,
+        theme: currentModal.theme,
+        redactEmails: currentModal.redactEmails,
+      })
+    ) {
+      return;
+    }
+    currentModal.previewDataUrl = "";
+    currentModal.stats = null;
+    currentModal.rendering = false;
+    currentModal.error = err instanceof Error ? err.message : String(err);
+    render();
+  }
+}
+
+function openNewSkillModal(): Promise<void> {
+  return openModal({
+    kind: "skill_editor",
+    editingId: null,
+    name: "",
+    slug: "",
+    description: "",
+    category: "自定义",
+    scope: "global",
+    content: "",
+  });
+}
+
+function bindGroupFeedEvents(): void {
+  document.querySelectorAll<HTMLElement>("[data-apply-live-tpl]").forEach((el) => {
+    el.onclick = () => {
+      const g = getActiveGroup();
+      const tpl = GROUP_SCENARIO_TEMPLATES.find((t) => t.id === el.dataset.applyLiveTpl);
+      if (!g || !tpl) return;
+      void runAction(async () => {
+        await api.updateGroupWorkflow(g.id, tpl.workflowMode, 2);
+        await api.updateGroupKnowledge({
+          groupId: g.id,
+          sharedContext: tpl.sharedContext,
+          sharedSkills: g.sharedSkills,
+          memberRoles: applyGroupTemplateToMembers(tpl, g.members),
+        });
+        showToast(bi(`已套用「${tpl.nameZh}」场景模板`, `Applied "${tpl.nameEn}" template`));
+      });
+    };
+  });
+
+  document.querySelectorAll<HTMLElement>("[data-quote-msg]").forEach((el) => {
+    el.onclick = () => {
+      const g = getActiveGroup();
+      const msg = g?.messages.find((m) => m.id === el.dataset.quoteMsg);
+      if (!g || !msg) return;
+      const snippet = msg.content.replace(/\s+/g, " ").trim().slice(0, 180);
+      groupQuoteByGroup.set(g.id, {
+        messageId: msg.id,
+        senderName: msg.senderName,
+        snippet,
+      });
+      if (msg.sender && !selectedGroupTargets.some((t) => memberId(t) === memberId(msg.sender!))) {
+        selectedGroupTargets = [msg.sender];
+        selectedAutoChannels = [];
+      }
+      lastRenderedShellHtml = "";
+      render();
+      (document.getElementById("group-input") as HTMLTextAreaElement | null)?.focus();
+    };
+  });
+
+  document.querySelectorAll<HTMLElement>("[data-preview-img-msg]").forEach((el) => {
+    el.onclick = () => {
+      const g = getActiveGroup();
+      const msg = g?.messages.find((m) => m.id === el.dataset.previewImgMsg);
+      const idx = Number(el.dataset.previewImgIdx || 0);
+      const att = msg?.attachments?.[idx];
+      if (!att) return;
+      void openModal({
+        kind: "image_preview",
+        src: att.dataUrl,
+        name: att.name || "image.png",
+      });
+    };
+  });
+
+  document.querySelectorAll<HTMLElement>("[data-mermaid-toggle]").forEach((btn) => {
+    btn.onclick = () => {
+      const card = btn.closest(".gm-mermaid-card");
+      if (!card) return;
+      const svgBox = card.querySelector<HTMLElement>(".gm-mermaid-svg");
+      const srcBox = card.querySelector<HTMLElement>(".gm-mermaid-src");
+      if (!svgBox || !srcBox) return;
+      const showingSrc = srcBox.style.display !== "none";
+      srcBox.style.display = showingSrc ? "none" : "block";
+      svgBox.style.display = showingSrc ? "block" : "none";
+      btn.textContent = showingSrc ? bi("源码", "Source") : bi("图表", "Diagram");
+    };
+  });
+
+  document.querySelectorAll<HTMLElement>("[data-mermaid-copy], [data-copy-code]").forEach((btn) => {
+    btn.onclick = () => {
+      const b64 = btn.dataset.mermaidCopy || btn.dataset.copyCode || "";
+      const decoded = decodeUtf8Base64(b64);
+      if (!decoded) return;
+      void navigator.clipboard
+        ?.writeText(decoded)
+        .then(() => showToast(bi("已复制代码到剪贴板", "Code copied to clipboard")))
+        .catch(() => showToast(bi("复制失败", "Copy failed"), true));
+    };
+  });
+
+  document.querySelectorAll<HTMLElement>("[data-open-ext-url]").forEach((a) => {
+    a.onclick = (e) => {
+      e.preventDefault();
+      const u = a.dataset.openExtUrl;
+      if (u && /^https?:\/\//i.test(u)) void api.openExternalUrl(u);
+    };
+  });
+
+  document.querySelectorAll<HTMLElement>("[data-pin-msg]").forEach((el) => {
+    el.onclick = () => {
+      const g = getActiveGroup();
+      const msg = g?.messages.find((m) => m.id === el.dataset.pinMsg);
+      if (!g || !msg) return;
+      void runAction(() =>
+        api.appendGroupSharedContext(g.id, `[${msg.senderName}] ${msg.content.slice(0, 600)}`)
+      );
+    };
+  });
+
+  document.querySelectorAll<HTMLElement>("[data-retry-msg]").forEach((el) => {
+    el.onclick = () => {
+      const g = getActiveGroup();
+      if (g) void runAction(() => api.retryGroupMessage(g.id, el.dataset.retryMsg!));
+    };
+  });
+}
+
+function bindEvents(): void {
+  document.querySelectorAll<HTMLElement>("[data-nav]").forEach((el) => {
+    el.onclick = () => {
+      const sec = el.dataset.nav as AppSection;
+      if (sec !== "sync") {
+        relayVaultDraftDirty = false;
+        relayVaultDraft = null;
+      }
+      void runAction(() => api.setSection(sec));
+    };
+  });
+
+  document.querySelectorAll<HTMLElement>("[data-open-url]").forEach((el) => {
+    el.onclick = (e) => {
+      e.preventDefault();
+      const url = el.dataset.openUrl;
+      if (url) void runAction(() => api.openExternalUrl(url));
+    };
+  });
+
+  document.getElementById("btn-back-workspace")?.addEventListener("click", () => {
+    void runAction(() => api.setSection("accounts"));
+  });
+
+  document.getElementById("btn-toggle-sidebar")?.addEventListener("click", () => {
+    void toggleSidebar();
+  });
+
+  document.getElementById("btn-toggle-lang")?.addEventListener("click", () => {
+    const next: LanguageMode = resolveLang(languagePref) === "zh-CN" ? "en-US" : "zh-CN";
+    languagePref = next;
+    saveLanguagePref(next);
+    render();
+  });
+
+  document.getElementById("btn-toggle-theme")?.addEventListener("click", () => {
+    const isDark = document.documentElement.dataset.theme === "dark";
+    void runAction(() => api.updateSettings({ theme: isDark ? "light" : "dark" }));
+  });
+
+  const openTasksModal = async () => {
+    await openModal({ kind: "tasks", loading: true, items: [] });
+    try {
+      const items = await api.scanScheduledTasks();
+      if (modal?.kind === "tasks") {
+        modal = { kind: "tasks", loading: false, items };
+        render();
+      }
+    } catch {
+      if (modal?.kind === "tasks") {
+        modal = { kind: "tasks", loading: false, items: [] };
+        render();
+      }
+    }
+  };
+  const toggleMiniCompanion = async () => {
+    const next = !miniMode;
+    try {
+      if (next && snapshot && snapshot.activeSection !== "accounts") {
+        await api.setSection("accounts");
+      }
+      if (modal) await openModal(null);
+      const res = await api.setMiniMode(next);
+      miniMode = Boolean(res?.mini);
+      render();
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : String(err), true);
+    }
+  };
+  const lockAppNow = () => {
+    if (!privacyPin) return;
+    appLocked = true;
+    lockError = "";
+    void api.setModalOpen(true);
+    render();
+  };
+
+  document.getElementById("btn-toggle-split-view")?.addEventListener("click", () => {
+    if (isSplitViewActive()) void closeSplitView();
+    else void openSplitView();
+  });
+  document.getElementById("btn-split-swap")?.addEventListener("click", () => {
+    void swapSplitAccounts();
+  });
+  document.getElementById("btn-split-close")?.addEventListener("click", () => {
+    void closeSplitView();
+  });
+  document.getElementById("btn-toggle-split-dual")?.addEventListener("click", () => {
+    splitDualSend = !splitDualSend;
+    render();
+  });
+  document.getElementById("split-secondary-select")?.addEventListener("change", (e) => {
+    const nextId = (e.target as HTMLSelectElement).value;
+    if (nextId) void openSplitView(nextId);
+  });
+  document.querySelectorAll<HTMLElement>("[data-split-open]").forEach((el) => {
+    el.onclick = (e) => {
+      e.stopPropagation();
+      const targetId = el.dataset.splitOpen;
+      if (!targetId) return;
+      if (splitSecondaryAccountId === targetId && isSplitViewActive()) {
+        void closeSplitView();
+      } else {
+        void openSplitView(targetId);
+      }
+    };
+  });
+  document.querySelectorAll<HTMLElement>("[data-split-drag]").forEach((handle) => {
+    handle.ondblclick = () => {
+      if (!splitSecondaryAccountId) return;
+      splitRatio = 0.5;
+      void api.setSplitView(splitSecondaryAccountId, 0.5).then(() => render());
+    };
+    handle.onpointerdown = (ev: PointerEvent) => {
+      const shell = document.getElementById("split-stage-shell");
+      if (!shell || !splitSecondaryAccountId) return;
+      ev.preventDefault();
+      handle.setPointerCapture?.(ev.pointerId);
+      const dividerEl = document.getElementById("split-divider");
+      const headerEl = shell.querySelector<HTMLElement>(".split-header-bar");
+      dividerEl?.classList.add("dragging");
+      const rect = shell.getBoundingClientRect();
+      let rafId = 0;
+      let latestRatio = splitRatio;
+
+      const applyRatio = (clientX: number) => {
+        if (rect.width <= 120) return;
+        latestRatio = Math.max(0.28, Math.min(0.72, (clientX - rect.left) / rect.width));
+        splitRatio = latestRatio;
+        const pct = (latestRatio * 100).toFixed(2);
+        if (dividerEl) dividerEl.style.left = `calc(${pct}% - 3px)`;
+        if (headerEl) headerEl.style.gridTemplateColumns = `calc(${pct}% - 3px) 6px 1fr`;
+        if (!rafId && splitSecondaryAccountId) {
+          const secId = splitSecondaryAccountId;
+          rafId = requestAnimationFrame(() => {
+            rafId = 0;
+            void api.setSplitView(secId, latestRatio);
+          });
+        }
+      };
+
+      const onMove = (me: PointerEvent) => applyRatio(me.clientX);
+      const onUp = () => {
+        dividerEl?.classList.remove("dragging");
+        window.removeEventListener("pointermove", onMove);
+        window.removeEventListener("pointerup", onUp);
+        window.removeEventListener("pointercancel", onUp);
+        if (rafId) {
+          cancelAnimationFrame(rafId);
+          rafId = 0;
+        }
+        if (splitSecondaryAccountId) {
+          void api.setSplitView(splitSecondaryAccountId, latestRatio);
+        }
+      };
+      window.addEventListener("pointermove", onMove);
+      window.addEventListener("pointerup", onUp);
+      window.addEventListener("pointercancel", onUp);
+    };
+  });
+
+  document.getElementById("btn-open-tasks-modal")?.addEventListener("click", () => {
+    void openTasksModal();
+  });
+  document.getElementById("btn-toggle-mini-mode")?.addEventListener("click", () => {
+    void toggleMiniCompanion();
+  });
+  document.getElementById("btn-lock-now")?.addEventListener("click", lockAppNow);
+  document.getElementById("btn-settings-lock-now")?.addEventListener("click", lockAppNow);
+
+  document.querySelectorAll<HTMLElement>("[data-mini-select-acc]").forEach((el) => {
+    el.onclick = () => {
+      void runAction(() => api.selectAccount(el.dataset.miniSelectAcc!));
+    };
+  });
+
+  document.getElementById("btn-tasks-rescan")?.addEventListener("click", () => {
+    void openTasksModal();
+  });
+  document.querySelectorAll<HTMLElement>("[data-task-open-acc]").forEach((el) => {
+    el.onclick = () => {
+      const accId = el.dataset.taskOpenAcc!;
+      void (async () => {
+        await openModal(null);
+        await runAction(() => api.selectAccount(accId));
+      })();
+    };
+  });
+
+  const cmdInp = document.getElementById("cmd-palette-input") as HTMLInputElement | null;
+  if (cmdInp && modal?.kind === "command_palette") {
+    cmdInp.focus();
+    cmdInp.setSelectionRange(cmdInp.value.length, cmdInp.value.length);
+    cmdInp.addEventListener("input", () => {
+      if (modal?.kind === "command_palette") {
+        modal.query = cmdInp.value;
+        render();
+      }
+    });
+    cmdInp.addEventListener("keydown", (e) => {
+      if (e.key === "Enter") {
+        e.preventDefault();
+        document.querySelector<HTMLElement>(".cmd-list .cmd-item")?.click();
+      }
+    });
+  }
+  document.querySelectorAll<HTMLElement>("[data-cmd-acc]").forEach((el) => {
+    el.onclick = () => {
+      const id = el.dataset.cmdAcc!;
+      void (async () => {
+        await openModal(null);
+        await runAction(() => api.selectAccount(id));
+      })();
+    };
+  });
+  document.querySelectorAll<HTMLElement>("[data-cmd-prompt]").forEach((el) => {
+    el.onclick = () => {
+      const qp = snapshot?.quickPrompts?.find((p) => p.id === el.dataset.cmdPrompt);
+      if (!qp) return;
+      void (async () => {
+        await openModal(null);
+        await api.setSection("accounts");
+        await api.injectTextToActiveMuse(qp.content, false);
+        showToast(bi(`已填入「${qp.label}」`, `Inserted '${qp.label}'`));
+      })();
+    };
+  });
+  document.querySelectorAll<HTMLElement>("[data-cmd-action]").forEach((el) => {
+    el.onclick = () => {
+      const act = el.dataset.cmdAction!;
+      void (async () => {
+        await openModal(null);
+        if (act === "mini") await toggleMiniCompanion();
+        else if (act === "tasks") await openTasksModal();
+        else if (act === "best") await runAction(() => api.switchToBestQuotaAccount());
+        else if (act === "handoff") await runAction(() => api.continueConversationOnBestAccount());
+        else if (act === "relay") document.getElementById("btn-open-relay-modal")?.click();
+        else if (act === "zoom_in") {
+          const r = await api.setActiveMuseZoom(0.1);
+          showToast(`${bi("页面缩放", "Zoom")}: ${r.zoomPercent}%`);
+        } else if (act === "zoom_out") {
+          const r = await api.setActiveMuseZoom(-0.1);
+          showToast(`${bi("页面缩放", "Zoom")}: ${r.zoomPercent}%`);
+        } else if (act === "zoom_reset") {
+          const r = await api.setActiveMuseZoom(0);
+          showToast(`${bi("页面缩放", "Zoom")}: ${r.zoomPercent}%`);
+        } else if (act === "theme") {
+          const isDark = document.documentElement.dataset.theme === "dark";
+          await runAction(() => api.updateSettings({ theme: isDark ? "light" : "dark" }));
+        } else if (act === "lang") {
+          languagePref = resolveLang(languagePref) === "zh-CN" ? "en-US" : "zh-CN";
+          saveLanguagePref(languagePref);
+          render();
+        } else if (act === "lock") {
+          lockAppNow();
+        }
+      })();
+    };
+  });
+
+  document.getElementById("btn-open-pin-setup")?.addEventListener("click", () => {
+    void openModal({ kind: "pin_setup", pin1: "", pin2: "", error: "" });
+  });
+  document.getElementById("btn-clear-pin")?.addEventListener("click", () => {
+    privacyPin = "";
+    try { localStorage.removeItem("muse_privacy_pin_v1"); } catch {}
+    showToast(bi("已关闭应用隐私锁", "Privacy PIN lock disabled"));
+    render();
+  });
+  document.getElementById("btn-submit-pin")?.addEventListener("click", () => {
+    if (modal?.kind !== "pin_setup") return;
+    const p1 = ((document.getElementById("m-pin-1") as HTMLInputElement | null)?.value || "").trim();
+    const p2 = ((document.getElementById("m-pin-2") as HTMLInputElement | null)?.value || "").trim();
+    if (!/^\d{4,8}$/.test(p1)) {
+      modal.pin1 = p1; modal.pin2 = p2;
+      modal.error = bi("请输入 4–8 位纯数字 PIN 码", "Enter a 4–8 digit numeric PIN");
+      render();
+      return;
+    }
+    if (p1 !== p2) {
+      modal.pin1 = p1; modal.pin2 = p2;
+      modal.error = bi("两次输入的 PIN 码不一致", "PIN codes do not match");
+      render();
+      return;
+    }
+    privacyPin = p1;
+    try { localStorage.setItem("muse_privacy_pin_v1", p1); } catch {}
+    void openModal(null);
+    showToast(bi("隐私 PIN 码已保存", "Privacy PIN saved"));
+  });
+
+  document.getElementById("set-dynamic-accent")?.addEventListener("change", (e) => {
+    dynamicAvatarAccent = (e.target as HTMLInputElement).checked;
+    try { localStorage.setItem("muse_dynamic_accent_v1", dynamicAvatarAccent ? "1" : "0"); } catch {}
+    applyDynamicAvatarAccent();
+    render();
+  });
+
+  document.getElementById("btn-toggle-group-isolate")?.addEventListener("click", () => {
+    groupIsolateMemory = !groupIsolateMemory;
+    try { localStorage.setItem("muse_group_isolate_mem_v1", groupIsolateMemory ? "1" : "0"); } catch {}
+    render();
+  });
+
+  document.getElementById("btn-top-primary-cta")?.addEventListener("click", () => {
+    const sec = snapshot?.activeSection ?? "accounts";
+    if (sec === "accounts") void openAddAccountModal();
+    else if (sec === "groups") void openCreateGroupModal();
+    else if (sec === "skills_plugins") {
+      if (skillsTab === "skills") void openNewSkillModal();
+      else if (skillsTab === "sync_hub") document.getElementById("btn-cap-send-audit")?.click();
+      else void openModal({ kind: "plugin_install", rawJson: "" });
+    } else if (sec === "muse_code") {
+      openMuseCodeProviderModal("openrouter");
+    }
+  });
+
+  document.getElementById("btn-open-relay-modal")?.addEventListener("click", () => {
+    const cfg = snapshot?.settings.relay;
+    void openModal({
+      kind: "relay",
+      tab: cfg?.relayUrl ? "remote" : "lan",
+      selectedLanIdx: 0,
+      portInput: String(cfg?.port || 17420),
+      relayUrlInput: cfg?.relayUrl || "",
+      testing: false,
+      diagResult: null,
+      troubleshootOpen: false,
+      troubleshootInput: "",
+      troubleshootOutcome: null,
+    });
+  });
+
+  document.getElementById("btn-open-update-modal")?.addEventListener("click", () => {
+    void openModal({ kind: "update" });
+  });
+  document.getElementById("btn-open-update-modal-settings")?.addEventListener("click", () => {
+    void openModal({ kind: "update" });
+  });
+  document.getElementById("btn-empty-check-update")?.addEventListener("click", () => {
+    void runAction(async () => {
+      await api.checkForUpdates(false);
+      await openModal({ kind: "update" });
+    });
+  });
+  document.getElementById("btn-check-updates")?.addEventListener("click", () => {
+    void runAction(() => api.checkForUpdates(false));
+  });
+
+  document.getElementById("account-search-input")?.addEventListener("input", (e) => {
+    accountSearch = (e.target as HTMLInputElement).value;
+    render();
+    const inp = document.getElementById("account-search-input") as HTMLInputElement | null;
+    if (inp) {
+      inp.focus();
+      inp.setSelectionRange(accountSearch.length, accountSearch.length);
+    }
+  });
+
+  document.getElementById("btn-empty-add")?.addEventListener("click", () => void openAddAccountModal());
+  document.getElementById("btn-empty-legacy")?.addEventListener("click", () => {
+    void runAction(() => api.importLegacyChromeExport());
+  });
+  document.getElementById("btn-open-downloads-modal")?.addEventListener("click", () => {
+    void openModal({ kind: "downloads" });
+  });
+
+  document.getElementById("btn-dismiss-notice")?.addEventListener("click", () => {
+    if (localToast) {
+      localToast = null;
+    } else if (snapshot?.notice) {
+      dismissedSnapshotNotice = snapshot.notice;
+    }
+    render();
+  });
+
+  document.getElementById("btn-refresh-all")?.addEventListener("click", () => {
+    void runAction(() => api.refreshAccountQuota());
+  });
+
+  document.querySelectorAll<HTMLElement>("[data-stop-prop]").forEach((el) => {
+    el.addEventListener("click", (e) => e.stopPropagation());
+  });
+
+  document.querySelectorAll<HTMLElement>("[data-select-account]").forEach((el) => {
+    const accId = el.dataset.selectAccount!;
+    el.onclick = () => {
+      void runAction(() => api.selectAccount(accId));
+    };
+    el.addEventListener("contextmenu", (e) => {
+      if (!snapshot || accId === snapshot.activeAccountId || snapshot.accounts.length < 2) return;
+      e.preventDefault();
+      void openSplitView(accId);
+    });
+    el.addEventListener("dragstart", (e) => {
+      draggedAccountId = accId;
+      el.classList.add("dragging");
+      e.dataTransfer?.setData("text/plain", accId);
+    });
+    el.addEventListener("dragend", () => {
+      draggedAccountId = null;
+      el.classList.remove("dragging");
+      document.querySelectorAll(".acc-card.drag-over").forEach((c) => c.classList.remove("drag-over"));
+    });
+    el.addEventListener("dragover", (e) => {
+      if (!draggedAccountId || draggedAccountId === accId) return;
+      e.preventDefault();
+      el.classList.add("drag-over");
+    });
+    el.addEventListener("dragleave", () => {
+      el.classList.remove("drag-over");
+    });
+    el.addEventListener("drop", (e) => {
+      e.preventDefault();
+      el.classList.remove("drag-over");
+      if (!draggedAccountId || draggedAccountId === accId || !snapshot) return;
+      const ids = snapshot.accounts.map((a) => a.id);
+      const fromIdx = ids.indexOf(draggedAccountId);
+      const toIdx = ids.indexOf(accId);
+      if (fromIdx < 0 || toIdx < 0) return;
+      ids.splice(fromIdx, 1);
+      ids.splice(toIdx, 0, draggedAccountId);
+      draggedAccountId = null;
+      void runAction(() => api.reorderAccounts(ids));
+    });
+  });
+
+  document.querySelectorAll<HTMLElement>("[data-filter-tag]").forEach((el) => {
+    el.onclick = () => {
+      selectedAccountTag = el.dataset.filterTag || "";
+      render();
+    };
+  });
+
+  document.querySelectorAll<HTMLElement>("[data-pin-account]").forEach((el) => {
+    el.onclick = () => {
+      void runAction(() => api.togglePinAccount(el.dataset.pinAccount!));
+    };
+  });
+
+  document.querySelectorAll<HTMLElement>("[data-edit-account]").forEach((el) => {
+    el.onclick = () => {
+      const acc = snapshot?.accounts.find((a) => a.id === el.dataset.editAccount);
+      if (!acc) return;
+      void openModal({
+        kind: "account",
+        editingId: acc.id,
+        alias: acc.alias,
+        email: acc.email || "",
+        note: acc.note,
+        tags: (acc.tags || []).join(", "),
+        proxyUrl: acc.proxyUrl || "",
+        timezone: acc.timezone || "",
+        cookieText: "",
+        proxyTestMsg: "",
+      });
+    };
+  });
+
+  document.querySelectorAll<HTMLElement>("[data-copy-cookie]").forEach((el) => {
+    el.onclick = () => {
+      void runAction(() => api.copyAccountCookies(el.dataset.copyCookie!, "netscape"));
+    };
+  });
+
+  document.querySelectorAll<HTMLElement>("[data-meta-center]").forEach((el) => {
+    el.onclick = () => {
+      void runAction(() => api.openMetaAccountCenter(el.dataset.metaCenter!));
+    };
+  });
+
+  document.querySelectorAll<HTMLElement>("[data-clear-account]").forEach((el) => {
+    el.onclick = () => {
+      if (!confirm("确定清理该账号隔离容器内的所有登录态并重新登录？")) return;
+      void runAction(() => api.clearAccountSession(el.dataset.clearAccount!));
+    };
+  });
+
+  document.querySelectorAll<HTMLElement>("[data-delete-account]").forEach((el) => {
+    el.onclick = () => {
+      if (!confirm("确定删除该账号及其隔离容器数据？")) return;
+      void runAction(() => api.deleteAccount(el.dataset.deleteAccount!));
+    };
+  });
+
+  document.getElementById("btn-reload-muse")?.addEventListener("click", () => {
+    void runAction(() => api.reloadActiveMuse());
+  });
+  document.getElementById("btn-muse-back")?.addEventListener("click", () => {
+    void runAction(() => api.navigateActiveMuse("back"));
+  });
+  document.getElementById("btn-muse-forward")?.addEventListener("click", () => {
+    void runAction(() => api.navigateActiveMuse("forward"));
+  });
+  document.getElementById("btn-muse-home")?.addEventListener("click", () => {
+    void runAction(() => api.navigateActiveMuse("home"));
+  });
+  document.getElementById("btn-muse-copy-url")?.addEventListener("click", () => {
+    void runAction(() => api.copyActiveMuseUrl());
+  });
+  document.getElementById("btn-switch-best-quota")?.addEventListener("click", () => {
+    void runAction(() => api.switchToBestQuotaAccount());
+  });
+  document.getElementById("btn-continue-best")?.addEventListener("click", () => {
+    void runAction(() => api.continueConversationOnBestAccount());
+  });
+  document.querySelectorAll<HTMLElement>("[data-run-prompt]").forEach((el) => {
+    el.onclick = (e) => {
+      const qp = (snapshot?.quickPrompts || []).find((p) => p.id === el.dataset.runPrompt);
+      if (!qp) return;
+      const autoSend = (e as MouseEvent).shiftKey;
+      if (isSplitViewActive() && splitDualSend && snapshot?.activeAccountId && splitSecondaryAccountId) {
+        const leftId = snapshot.activeAccountId;
+        const rightId = splitSecondaryAccountId;
+        void runAction(async () => {
+          const [r1, r2] = await Promise.all([
+            api.injectTextToAccount(leftId, qp.content, autoSend),
+            api.injectTextToAccount(rightId, qp.content, autoSend),
+          ]);
+          if (!r1.ok && !r2.ok) throw new Error(r1.error || r2.error || "注入失败");
+        }, autoSend ? `已向左右双号发送「${qp.label}」` : `已将「${qp.label}」同步填入左右双号`);
+        return;
+      }
+      void runAction(async () => {
+        const res = await api.injectTextToActiveMuse(qp.content, autoSend);
+        if (!res.ok) throw new Error(res.error || "注入失败");
+      }, autoSend ? `已发送「${qp.label}」` : `已填入「${qp.label}」到 Muse 输入框`);
+    };
+  });
+  document.getElementById("btn-manage-prompts")?.addEventListener("click", () => {
+    void openModal({ kind: "quick_prompts", editingId: null, label: "", content: "" });
+  });
+  document.getElementById("btn-refresh-cur-quota")?.addEventListener("click", () => {
+    if (snapshot?.activeAccountId) void runAction(() => api.refreshAccountQuota(snapshot!.activeAccountId!));
+  });
+  document.getElementById("btn-open-spaces")?.addEventListener("click", () => {
+    if (snapshot?.activeAccountId) void runAction(() => api.openMuseSpaces(snapshot!.activeAccountId!));
+  });
+  document.getElementById("btn-export-md")?.addEventListener("click", () => {
+    void runAction(() => api.exportActiveConversation());
+  });
+  document.getElementById("quick-inject-skill")?.addEventListener("change", (e) => {
+    const sel = e.target as HTMLSelectElement;
+    const sk = snapshot?.skills.find((s) => s.id === sel.value);
+    sel.value = "";
+    if (!sk) return;
+    if (isSplitViewActive() && splitDualSend && snapshot?.activeAccountId && splitSecondaryAccountId) {
+      const leftId = snapshot.activeAccountId;
+      const rightId = splitSecondaryAccountId;
+      void runAction(async () => {
+        const [r1, r2] = await Promise.all([
+          api.injectTextToAccount(leftId, sk.content, false),
+          api.injectTextToAccount(rightId, sk.content, false),
+        ]);
+        if (!r1.ok && !r2.ok) throw new Error(r1.error || r2.error || "注入失败");
+      }, `已将技能「${sk.name}」同步填入左右双号`);
+      return;
+    }
+    void runAction(async () => {
+      const res = await api.injectTextToActiveMuse(sk.content, false);
+      if (!res.ok) throw new Error(res.error || "注入失败");
+    }, `已将技能「${sk.name}」填入 Muse 输入框`);
+  });
+
+  document.getElementById("btn-empty-group")?.addEventListener("click", () => void openCreateGroupModal());
+  document.querySelectorAll<HTMLElement>("[data-empty-tpl]").forEach((el) => {
+    el.onclick = () => {
+      const tpl = GROUP_SCENARIO_TEMPLATES.find((t) => t.id === el.dataset.emptyTpl);
+      void openCreateGroupModal(tpl);
+    };
+  });
+  document.querySelectorAll<HTMLElement>("[data-apply-live-tpl]").forEach((el) => {
+    el.onclick = () => {
+      const g = getActiveGroup();
+      const tpl = GROUP_SCENARIO_TEMPLATES.find((t) => t.id === el.dataset.applyLiveTpl);
+      if (!g || !tpl) return;
+      void runAction(async () => {
+        await api.updateGroupWorkflow(g.id, tpl.workflowMode, g.maxRelayHops || 2);
+        await api.updateGroupKnowledge({
+          groupId: g.id,
+          sharedContext: tpl.sharedContext,
+          sharedSkills: g.sharedSkills,
+          memberRoles: applyGroupTemplateToMembers(tpl, g.members),
+        });
+      }, bi(`已套用模板「${tpl.nameZh}」（指挥官模式与角色分工已就绪）`, `Applied "${tpl.nameEn}" template`));
+    };
+  });
+
+  document.getElementById("btn-manage-ext")?.addEventListener("click", () => {
+    void openModal({
+      kind: "external_agents",
+      editingId: null,
+      agentKind: "openai_api",
+      name: "",
+      baseUrl: "https://api.openai.com/v1",
+      apiKey: "",
+      model: "gpt-4o",
+      command: "claude",
+      args: "-p",
+      workdir: "",
+    });
+  });
+
+  document.querySelectorAll<HTMLElement>("[data-select-group]").forEach((el) => {
+    el.onclick = () => {
+      selectedGroupTargets = [];
+      selectedAutoChannels = [];
+      void runAction(() => api.selectGroupChat(el.dataset.selectGroup!));
+    };
+  });
+
+  document.querySelectorAll<HTMLElement>("[data-edit-group]").forEach((el) => {
+    el.onclick = () => {
+      const g = snapshot?.groupChats.find((x) => x.id === el.dataset.editGroup);
+      if (!g) return;
+      void openModal({
+        kind: "group",
+        editingId: g.id,
+        name: g.name,
+        members: [...g.members],
+      });
+    };
+  });
+
+  document.querySelectorAll<HTMLElement>("[data-delete-group]").forEach((el) => {
+    el.onclick = () => {
+      if (!confirm("确定删除该群聊？")) return;
+      const gid = el.dataset.deleteGroup!;
+      groupDraftByGroup.delete(gid);
+      groupDraftVersionByGroup.delete(gid);
+      bumpGroupAttachmentEpoch(gid);
+      groupAttachmentsByGroup.delete(gid);
+      groupCompressingCountByGroup.delete(gid);
+      groupQuoteByGroup.delete(gid);
+      groupRoundsByGroup.delete(gid);
+      selectedGroupTargets = [];
+      selectedAutoChannels = [];
+      void runAction(() => api.deleteGroupChat(gid));
+    };
+  });
+
+  document.getElementById("btn-group-knowledge")?.addEventListener("click", () => {
+    const g = getActiveGroup();
+    if (!g) return;
+    const roles: Record<string, string> = {};
+    for (const r of g.memberRoles) roles[memberId(r.member)] = r.role;
+    void openModal({
+      kind: "group_knowledge",
+      groupId: g.id,
+      tab: "context",
+      sharedContext: g.sharedContext,
+      sharedSkills: g.sharedSkills.map((s) => ({ ...s })),
+      memberRoles: roles,
+    });
+  });
+
+  document.getElementById("btn-group-pin-round")?.addEventListener("click", () => {
+    const g = getActiveGroup();
+    if (g) void runAction(() => api.pinLatestRoundConclusion(g.id));
+  });
+
+  const handleStopGroup = () => {
+    const g = getActiveGroup();
+    if (g) void runAction(() => api.stopGroupGeneration(g.id));
+  };
+  document.getElementById("btn-group-stop")?.addEventListener("click", handleStopGroup);
+  document.getElementById("btn-group-stop-inline")?.addEventListener("click", handleStopGroup);
+
+  document.getElementById("btn-group-share-img")?.addEventListener("click", () => {
+    const g = getActiveGroup();
+    if (!g) return;
+    void openModal({
+      kind: "group_share",
+      groupId: g.id,
+      scope: "latest_round",
+      theme: isDarkThemeActive() ? "dark" : "light",
+      redactEmails: true,
+      previewDataUrl: "",
+      rendering: true,
+      error: "",
+      renderSeq: 0,
+      stats: null,
+    }).then(() => void refreshGroupSharePreview());
+  });
+
+  document.querySelectorAll<HTMLElement>("[data-set-rounds]").forEach((el) => {
+    el.onclick = () => {
+      const g = getActiveGroup();
+      if (!g) return;
+      const n = Math.max(1, Math.min(5, Number(el.dataset.setRounds) || 1));
+      groupRoundsByGroup.set(g.id, n);
+      render();
+    };
+  });
+
+  document.getElementById("btn-clear-quote")?.addEventListener("click", () => {
+    const g = getActiveGroup();
+    if (!g) return;
+    groupQuoteByGroup.delete(g.id);
+    lastRenderedShellHtml = "";
+    render();
+  });
+
+  document.querySelectorAll<HTMLElement>("[data-rm-att]").forEach((el) => {
+    el.onclick = () => {
+      const g = getActiveGroup();
+      if (!g) return;
+      const next = getGroupAttachments(g.id).filter((a) => a.id !== el.dataset.rmAtt);
+      if (next.length === 0) groupAttachmentsByGroup.delete(g.id);
+      else groupAttachmentsByGroup.set(g.id, next);
+      lastRenderedShellHtml = "";
+      render();
+    };
+  });
+
+  const imgInput = document.getElementById("group-img-input") as HTMLInputElement | null;
+  document.getElementById("btn-group-pick-img")?.addEventListener("click", () => {
+    imgInput?.click();
+  });
+  imgInput?.addEventListener("change", () => {
+    const g = getActiveGroup();
+    if (g && imgInput.files && imgInput.files.length > 0) {
+      void addImageFilesToGroup(g.id, imgInput.files);
+      imgInput.value = "";
+    }
+  });
+
+  const dropComposer = document.getElementById("group-composer-drop");
+  if (dropComposer) {
+    dropComposer.addEventListener("dragover", (e) => {
+      e.preventDefault();
+      dropComposer.classList.add("drag-over");
+    });
+    dropComposer.addEventListener("dragleave", () => {
+      dropComposer.classList.remove("drag-over");
+    });
+    dropComposer.addEventListener("drop", (e) => {
+      e.preventDefault();
+      dropComposer.classList.remove("drag-over");
+      const g = getActiveGroup();
+      if (g && e.dataTransfer?.files && e.dataTransfer.files.length > 0) {
+        void addImageFilesToGroup(g.id, e.dataTransfer.files);
+      }
+    });
+  }
+
+  document.getElementById("btn-group-new-topic")?.addEventListener("click", () => {
+    const g = getActiveGroup();
+    if (!g) return;
+    const keep = confirm("开启新话题：点击「确定」保留共享上下文，点击「取消」同时清空共享上下文。");
+    bumpGroupAttachmentEpoch(g.id);
+    groupAttachmentsByGroup.delete(g.id);
+    groupQuoteByGroup.delete(g.id);
+    void runAction(() => api.startGroupNewTopic(g.id, keep));
+  });
+
+  document.querySelectorAll<HTMLElement>("[data-wf-mode]").forEach((el) => {
+    el.onclick = () => {
+      const g = getActiveGroup();
+      if (!g) return;
+      void runAction(() =>
+        api.updateGroupWorkflow(g.id, el.dataset.wfMode as GroupWorkflowMode, g.maxRelayHops)
+      );
+    };
+  });
+
+  document.querySelectorAll<HTMLElement>("[data-wf-hops]").forEach((el) => {
+    el.onclick = () => {
+      const g = getActiveGroup();
+      if (!g) return;
+      void runAction(() =>
+        api.updateGroupWorkflow(g.id, g.workflowMode, Number(el.dataset.wfHops))
+      );
+    };
+  });
+
+  document.getElementById("chip-target-all")?.addEventListener("click", () => {
+    selectedGroupTargets = [];
+    selectedAutoChannels = [];
+    render();
+  });
+
+  document.querySelectorAll<HTMLElement>("[data-auto-channel]").forEach((el) => {
+    el.onclick = () => {
+      const ch = el.dataset.autoChannel as MemberKind;
+      selectedAutoChannels = selectedAutoChannels.includes(ch)
+        ? selectedAutoChannels.filter((x) => x !== ch)
+        : [...selectedAutoChannels, ch];
+      render();
+    };
+  });
+
+  document.querySelectorAll<HTMLElement>("[data-toggle-target]").forEach((el) => {
+    el.onclick = () => {
+      const [kind, id] = el.dataset.toggleTarget!.split(":") as [MemberKind, string];
+      const key: MemberKey = { kind, id };
+      const exists = selectedGroupTargets.some((t) => memberId(t) === memberId(key));
+      selectedGroupTargets = exists
+        ? selectedGroupTargets.filter((t) => memberId(t) !== memberId(key))
+        : [...selectedGroupTargets, key];
+      render();
+    };
+  });
+
+  const groupInput = document.getElementById("group-input") as HTMLTextAreaElement | null;
+  if (groupInput) {
+    groupInput.addEventListener("input", () => {
+      const g = getActiveGroup();
+      if (g) setGroupDraft(g.id, groupInput.value);
+    });
+    groupInput.addEventListener("paste", (e) => {
+      const g = getActiveGroup();
+      const items = e.clipboardData?.items;
+      if (!g || !items) return;
+      const files: File[] = [];
+      for (const item of Array.from(items)) {
+        if (item.kind === "file" && item.type.startsWith("image/")) {
+          const f = item.getAsFile();
+          if (f) files.push(f);
+        }
+      }
+      if (files.length > 0) {
+        e.preventDefault();
+        void addImageFilesToGroup(g.id, files);
+      }
+    });
+    groupInput.addEventListener("keydown", (e) => {
+      if ((e.metaKey || e.ctrlKey) && e.key === "Enter") {
+        e.preventDefault();
+        document.getElementById("btn-group-send")?.click();
+      }
+    });
+  }
+
+  document.getElementById("btn-group-send")?.addEventListener("click", () => {
+    const g = getActiveGroup();
+    if (!g || groupSendInFlightByGroup.has(g.id)) return;
+    const gid = g.id;
+    if (isGroupCompressingImages(gid)) {
+      showToast(bi("图片正在压缩，请稍候片刻再发送", "Images are still compressing — please wait a moment"), true);
+      return;
+    }
+    const rawText = getGroupDraft(gid).trim();
+    const pendingAtts = [...getGroupAttachments(gid)];
+    const pendingQuote = groupQuoteByGroup.get(gid) || null;
+    const rounds = getGroupRounds(gid);
+    if (!rawText && pendingAtts.length === 0) return;
+    const text =
+      rawText && groupIsolateMemory
+        ? wrapGroupMemoryIsolationPrompt(rawText, resolveLang(languagePref))
+        : rawText;
+    // Clear draft, attachments & quote immediately and bump epoch so in-flight compressions can never resurrect sent images
+    const clearedVersion = setGroupDraft(gid, "");
+    const sentEpoch = bumpGroupAttachmentEpoch(gid);
+    groupAttachmentsByGroup.delete(gid);
+    groupQuoteByGroup.delete(gid);
+    groupSendInFlightByGroup.add(gid);
+    // Render through normal pipeline (not raw DOM mutation) so lastRenderedShellHtml always stays in sync
+    render();
+    void (async () => {
+      try {
+        await api.sendGroupMessage({
+          groupId: gid,
+          content: text,
+          targetMembers: selectedGroupTargets.length > 0 ? selectedGroupTargets : undefined,
+          autoChannels: selectedAutoChannels.length > 0 ? selectedAutoChannels : undefined,
+          attachments: pendingAtts.length > 0 ? pendingAtts : undefined,
+          quote: pendingQuote || undefined,
+          discussionRounds: rounds > 1 ? rounds : undefined,
+        });
+      } catch (err) {
+        // Restore failed draft only if the user hasn't started typing a newer draft in this group
+        if (getGroupDraftVersion(gid) === clearedVersion && !getGroupDraft(gid).trim()) {
+          setGroupDraft(gid, rawText);
+        }
+        if (
+          pendingAtts.length > 0 &&
+          getGroupAttachmentEpoch(gid) === sentEpoch &&
+          getGroupAttachments(gid).length === 0
+        ) {
+          groupAttachmentsByGroup.set(gid, pendingAtts);
+        }
+        if (pendingQuote && !groupQuoteByGroup.has(gid)) {
+          groupQuoteByGroup.set(gid, pendingQuote);
+        }
+        showToast(err instanceof Error ? err.message : String(err), true);
+      } finally {
+        groupSendInFlightByGroup.delete(gid);
+        lastRenderedShellHtml = "";
+        render();
+      }
+    })();
+  });
+
+  bindGroupFeedEvents();
+
+  document.querySelectorAll<HTMLElement>("[data-sp-tab]").forEach((el) => {
+    el.onclick = () => {
+      skillsTab = el.dataset.spTab as "skills" | "plugins" | "sync_hub";
+      render();
+    };
+  });
+
+  document.getElementById("cap-source-select")?.addEventListener("change", (e) => {
+    capSourceAccountId = (e.target as HTMLSelectElement).value;
+    render();
+  });
+  document.getElementById("cap-target-select")?.addEventListener("change", (e) => {
+    capTargetAccountId = (e.target as HTMLSelectElement).value;
+    render();
+  });
+  document.getElementById("btn-cap-toggle-paste")?.addEventListener("click", () => {
+    capPasteOpen = !capPasteOpen;
+    render();
+  });
+  document.getElementById("cap-paste-textarea")?.addEventListener("input", (e) => {
+    capPasteText = (e.target as HTMLTextAreaElement).value;
+  });
+  document.getElementById("btn-cap-send-audit")?.addEventListener("click", () => {
+    const srcId =
+      (document.getElementById("cap-source-select") as HTMLSelectElement | null)?.value ||
+      snapshot?.activeAccountId ||
+      snapshot?.accounts[0]?.id;
+    if (!srcId) return;
+    capSourceAccountId = srcId;
+    const prompt = buildAuditCapabilitiesPrompt(resolveLang(languagePref));
+    void runAction(async () => {
+      await api.selectAccount(srcId);
+      const res = await api.injectTextToActiveMuse(prompt, true);
+      if (!res.ok) throw new Error(res.error || bi("发送盘点指令失败，请先打开该账号", "Failed to send audit prompt"));
+    }, bi("已发送能力盘点指令，等 Muse 回复后回到「跨号能力同步」点击「读取回复并入库」", "Audit prompt sent. Click 'Import Latest Reply' once Muse finishes."));
+  });
+  document.getElementById("btn-cap-read-reply")?.addEventListener("click", () => {
+    const srcId =
+      (document.getElementById("cap-source-select") as HTMLSelectElement | null)?.value ||
+      snapshot?.activeAccountId ||
+      snapshot?.accounts[0]?.id;
+    if (!srcId) return;
+    const srcAcc = snapshot?.accounts.find((a) => a.id === srcId);
+    void runAction(async () => {
+      if (snapshot?.activeAccountId !== srcId) {
+        await api.selectAccount(srcId);
+      }
+      const res = await api.readActiveMuseLatestReply();
+      if (!res.ok || !res.text) {
+        throw new Error(bi("未读取到回复内容，可展开「手动粘贴 JSON」导入", "Could not read latest reply. You can paste JSON manually."));
+      }
+      const items = parseCapabilitiesReply(res.text, srcId, srcAcc?.alias || "Muse");
+      if (items.length === 0) {
+        throw new Error(bi("回复中未解析到有效 JSON 能力列表，请确认 Muse 已回复完毕", "No valid Skill/MCP JSON array found in latest reply."));
+      }
+      const n = mergeSharedCapabilities(items);
+      showToast(bi(`已从「${srcAcc?.alias || "Muse"}」收录 ${n} 项能力`, `Imported ${n} capabilities from ${srcAcc?.alias || "Muse"}`));
+      render();
+    });
+  });
+  document.getElementById("btn-cap-import-pasted")?.addEventListener("click", () => {
+    const srcId =
+      (document.getElementById("cap-source-select") as HTMLSelectElement | null)?.value ||
+      snapshot?.activeAccountId ||
+      snapshot?.accounts[0]?.id ||
+      "manual";
+    const srcAcc = snapshot?.accounts.find((a) => a.id === srcId);
+    const items = parseCapabilitiesReply(capPasteText, srcId, srcAcc?.alias || "Muse");
+    if (items.length === 0) {
+      showToast(bi("未解析到有效 JSON 数组，请检查格式", "No valid JSON array found"), true);
+      return;
+    }
+    const n = mergeSharedCapabilities(items);
+    capPasteText = "";
+    capPasteOpen = false;
+    showToast(bi(`已收录 ${n} 项共享能力`, `Imported ${n} shared capabilities`));
+    render();
+  });
+  document.getElementById("btn-cap-batch-sync")?.addEventListener("click", () => {
+    const targetId =
+      (document.getElementById("cap-target-select") as HTMLSelectElement | null)?.value ||
+      capTargetAccountId;
+    if (!targetId) return;
+    const unsynced = sharedCapabilities.filter((c) => !c.syncedAccountIds.includes(targetId));
+    if (unsynced.length === 0) return;
+    const prompt = buildBatchImportCapabilitiesPrompt(unsynced, resolveLang(languagePref));
+    void runAction(async () => {
+      await api.selectAccount(targetId);
+      const res = await api.injectTextToActiveMuse(prompt, false);
+      if (!res.ok) throw new Error(res.error || bi("填入同步指令失败", "Failed to fill sync prompt"));
+      for (const item of unsynced) {
+        if (!item.syncedAccountIds.includes(targetId)) item.syncedAccountIds.push(targetId);
+      }
+      saveSharedCapabilities();
+    }, bi(`已将 ${unsynced.length} 项能力同步指令填入目标账号输入框，确认后发送即可`, `Filled ${unsynced.length} capabilities into target account composer`));
+  });
+  document.querySelectorAll<HTMLElement>("[data-sync-one-cap]").forEach((el) => {
+    el.onclick = () => {
+      const cap = sharedCapabilities.find((c) => c.id === el.dataset.syncOneCap);
+      const targetId =
+        (document.getElementById("cap-target-select") as HTMLSelectElement | null)?.value ||
+        capTargetAccountId ||
+        snapshot?.accounts.find((a) => a.id !== cap?.sourceAccountId)?.id;
+      if (!cap || !targetId) return;
+      const prompt = buildBatchImportCapabilitiesPrompt([cap], resolveLang(languagePref));
+      void runAction(async () => {
+        await api.selectAccount(targetId);
+        const res = await api.injectTextToActiveMuse(prompt, false);
+        if (!res.ok) throw new Error(res.error || bi("填入同步指令失败", "Failed to fill sync prompt"));
+        if (!cap.syncedAccountIds.includes(targetId)) cap.syncedAccountIds.push(targetId);
+        saveSharedCapabilities();
+      }, bi(`已将「${cap.name}」同步指令填入目标账号输入框`, `Filled '${cap.name}' sync prompt into target account`));
+    };
+  });
+  document.querySelectorAll<HTMLElement>("[data-delete-cap]").forEach((el) => {
+    el.onclick = () => {
+      sharedCapabilities = sharedCapabilities.filter((c) => c.id !== el.dataset.deleteCap);
+      saveSharedCapabilities();
+      render();
+    };
+  });
+
+  document.getElementById("skill-search-input")?.addEventListener("input", (e) => {
+    skillSearch = (e.target as HTMLInputElement).value;
+    render();
+    const inp = document.getElementById("skill-search-input") as HTMLInputElement | null;
+    if (inp) {
+      inp.focus();
+      inp.setSelectionRange(skillSearch.length, skillSearch.length);
+    }
+  });
+
+  document.getElementById("btn-new-skill")?.addEventListener("click", () => void openNewSkillModal());
+  document.getElementById("btn-import-skill-md")?.addEventListener("click", () => {
+    void runAction(() => api.importSkillMarkdownFiles());
+  });
+  document.getElementById("btn-scan-skill-dir")?.addEventListener("click", () => {
+    void runAction(() => api.scanLocalSkillsFolder());
+  });
+
+  const openInstallPlugin = () => openModal({ kind: "plugin_install", rawJson: "" });
+  document.getElementById("btn-install-plugin")?.addEventListener("click", openInstallPlugin);
+  document.getElementById("btn-top-install-plugin")?.addEventListener("click", openInstallPlugin);
+  document.getElementById("btn-import-plugin-file")?.addEventListener("click", () => {
+    void runAction(() => api.importPluginJsonFile());
+  });
+
+  document.querySelectorAll<HTMLElement>("[data-add-preset-skill]").forEach((el) => {
+    el.onclick = () => {
+      const preset = BUILTIN_SKILL_PRESETS[Number(el.dataset.addPresetSkill)];
+      if (!preset) return;
+      void runAction(() => api.upsertSkill(preset), `已添加预设技能「${preset.name}」`);
+    };
+  });
+
+  document.querySelectorAll<HTMLInputElement>("[data-toggle-skill]").forEach((el) => {
+    el.onchange = () => {
+      void runAction(() => api.toggleSkill(el.dataset.toggleSkill!, el.checked));
+    };
+  });
+
+  document.querySelectorAll<HTMLElement>("[data-inject-skill]").forEach((el) => {
+    el.onclick = () => {
+      const sk = snapshot?.skills.find((s) => s.id === el.dataset.injectSkill);
+      if (!sk) return;
+      void runAction(async () => {
+        await api.setSection("accounts");
+        const res = await api.injectTextToActiveMuse(sk.content, false);
+        if (!res.ok) throw new Error(res.error || "请先选中并打开一个 Muse 账号");
+      }, `已将「${sk.name}」填入 Muse 输入框`);
+    };
+  });
+
+  document.querySelectorAll<HTMLElement>("[data-attach-skill-group]").forEach((el) => {
+    el.onclick = () => {
+      const sel = document.getElementById("attach-target-group") as HTMLSelectElement | null;
+      const gid = sel?.value || snapshot?.groupChats[0]?.id;
+      if (!gid) return;
+      void runAction(() => api.attachSkillToGroup(el.dataset.attachSkillGroup!, gid));
+    };
+  });
+
+  document.querySelectorAll<HTMLElement>("[data-export-skill]").forEach((el) => {
+    el.onclick = () => {
+      void runAction(() => api.exportSkillMarkdown(el.dataset.exportSkill!));
+    };
+  });
+
+  document.querySelectorAll<HTMLElement>("[data-edit-skill]").forEach((el) => {
+    el.onclick = () => {
+      const sk = snapshot?.skills.find((s) => s.id === el.dataset.editSkill);
+      if (!sk) return;
+      void openModal({
+        kind: "skill_editor",
+        editingId: sk.id,
+        name: sk.name,
+        slug: sk.slug,
+        description: sk.description,
+        category: sk.category,
+        scope: sk.scope,
+        content: sk.content,
+      });
+    };
+  });
+
+  document.querySelectorAll<HTMLElement>("[data-delete-skill]").forEach((el) => {
+    el.onclick = () => {
+      if (!confirm("确定删除该 Skill？")) return;
+      void runAction(() => api.deleteSkill(el.dataset.deleteSkill!));
+    };
+  });
+
+  document.querySelectorAll<HTMLInputElement>("[data-toggle-plugin]").forEach((el) => {
+    el.onchange = () => {
+      void runAction(() => api.togglePlugin(el.dataset.togglePlugin!, el.checked));
+    };
+  });
+
+  document.querySelectorAll<HTMLElement>("[data-config-plugin]").forEach((el) => {
+    el.onclick = () => {
+      const pl = snapshot?.plugins.find((p) => p.id === el.dataset.configPlugin);
+      if (!pl) return;
+      void openModal({
+        kind: "plugin_config",
+        pluginId: pl.id,
+        customCss: pl.customCss || "",
+        extraDanger: String(pl.config?.extraDangerKeywords ?? ""),
+        cooldownMs: Number(pl.config?.cooldownMs ?? 4000),
+        preferAlwaysAllow: pl.config?.preferSingleAllow === false,
+        allowAllPermissions: pl.config?.allowAllPermissions === true,
+        intervalMins: Number(pl.config?.intervalMins ?? snapshot?.settings.silentSyncIntervalMins ?? 15),
+      });
+    };
+  });
+
+  document.querySelectorAll<HTMLElement>("[data-export-plugin]").forEach((el) => {
+    el.onclick = () => {
+      void runAction(() => api.exportPluginJson(el.dataset.exportPlugin!));
+    };
+  });
+
+  document.querySelectorAll<HTMLElement>("[data-delete-plugin]").forEach((el) => {
+    el.onclick = () => {
+      if (!confirm("确定卸载该自定义插件及其附带技能？")) return;
+      void runAction(() => api.deletePlugin(el.dataset.deletePlugin!));
+    };
+  });
+
+  document.querySelectorAll<HTMLElement>("[data-run-wh-plugin]").forEach((el) => {
+    el.onclick = () => {
+      const pid = el.dataset.runWhPlugin || "";
+      const wid = el.dataset.runWhId || "";
+      const row = el.closest(".field-row");
+      const inp = row?.querySelector<HTMLInputElement>("input[data-wh-plugin-id]") ?? null;
+      void runAction(() => api.runPluginWebhook(pid, wid, inp?.value || ""));
+    };
+  });
+
+  const syncPassInp = document.getElementById("sync-passphrase") as HTMLInputElement | null;
+  if (syncPassInp) {
+    syncPassInp.addEventListener("input", () => {
+      syncPassphrase = syncPassInp.value;
+    });
+  }
+  const readWebDavForm = () => ({
+    url: (document.getElementById("wd-url") as HTMLInputElement)?.value || "",
+    username: (document.getElementById("wd-user") as HTMLInputElement)?.value || "",
+    password: (document.getElementById("wd-pass") as HTMLInputElement)?.value || "",
+    filename: (document.getElementById("wd-file") as HTMLInputElement)?.value || "muse-switcher-sync.musebackup",
+  });
+
+  document.getElementById("btn-export-backup")?.addEventListener("click", () => {
+    void runAction(() => api.exportEncryptedBackup(syncPassphrase));
+  });
+  document.getElementById("btn-import-backup")?.addEventListener("click", () => {
+    void runAction(() => api.importEncryptedBackup(syncPassphrase));
+  });
+  document.getElementById("btn-wd-test")?.addEventListener("click", () => {
+    void runAction(async () => {
+      const res = await api.testWebDav(readWebDavForm());
+      showToast(res.message, !res.ok);
+    });
+  });
+  document.getElementById("btn-wd-push")?.addEventListener("click", () => {
+    void runAction(() => api.pushWebDav(readWebDavForm(), syncPassphrase));
+  });
+  document.getElementById("btn-wd-pull")?.addEventListener("click", () => {
+    void runAction(() => api.pullWebDav(readWebDavForm(), syncPassphrase));
+  });
+  document.getElementById("btn-import-legacy-chrome")?.addEventListener("click", () => {
+    void runAction(() => api.importLegacyChromeExport());
+  });
+
+  // Sync sub-tab switcher & Relay Vault handlers
+  document.querySelectorAll<HTMLElement>("[data-sync-subtab]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const next = btn.dataset.syncSubtab as "backup" | "relay_vault";
+      if (next && next !== syncSubTab) {
+        if (next === "backup") {
+          relayVaultDraftDirty = false;
+          relayVaultDraft = null;
+        }
+        syncSubTab = next;
+        render();
+      }
+    });
+  });
+
+  const syncVaultDraftFromDom = (forPersist = false): RelayVaultConfig => {
+    const cur = getEffectiveRelayVaultConfig();
+    const enabledEl = document.getElementById("rv-enabled") as HTMLInputElement | null;
+    if (enabledEl) cur.enabled = enabledEl.checked;
+    const localEl = document.getElementById("rv-local-path") as HTMLInputElement | null;
+    if (localEl) cur.localFolderPath = forPersist ? localEl.value.trim() : localEl.value;
+    const wdEl = document.getElementById("rv-webdav-subdir") as HTMLInputElement | null;
+    if (wdEl) cur.webdavSubdir = forPersist ? (wdEl.value.trim() || "Muse-Relay-Vault") : wdEl.value;
+    const gdNameEl = document.getElementById("rv-gd-name") as HTMLInputElement | null;
+    if (gdNameEl) cur.googleDriveFolderName = forPersist ? (gdNameEl.value.trim() || "Muse-Relay-Vault") : gdNameEl.value;
+    const gdIdEl = document.getElementById("rv-gd-id") as HTMLInputElement | null;
+    if (gdIdEl) cur.googleDriveFolderId = forPersist ? gdIdEl.value.trim() : gdIdEl.value;
+    const gdTokEl = document.getElementById("rv-gd-token") as HTMLInputElement | null;
+    if (gdTokEl) cur.googleDriveAccessToken = forPersist ? gdTokEl.value.trim() : gdTokEl.value;
+    const dailyEnEl = document.getElementById("rv-daily-enabled") as HTMLInputElement | null;
+    if (dailyEnEl) cur.dailyBackupEnabled = dailyEnEl.checked;
+    const dailyHourEl = document.getElementById("rv-daily-hour") as HTMLSelectElement | null;
+    if (dailyHourEl) {
+      const n = Number(dailyHourEl.value);
+      cur.dailyBackupHour = Number.isFinite(n) ? Math.max(0, Math.min(23, Math.trunc(n))) : 23;
+    }
+    const autoRelEl = document.getElementById("rv-auto-relay") as HTMLInputElement | null;
+    if (autoRelEl) cur.autoRelayEnabled = autoRelEl.checked;
+    const thrEl = document.getElementById("rv-threshold") as HTMLSelectElement | null;
+    if (thrEl) {
+      const n = Number(thrEl.value);
+      cur.relayThresholdRemainingPct = Number.isFinite(n) ? Math.max(0, Math.min(50, Math.trunc(n))) : 5;
+    }
+    const scanEl = document.getElementById("rv-scan-interval") as HTMLSelectElement | null;
+    if (scanEl) {
+      const n = Number(scanEl.value);
+      cur.emergencyScanIntervalMins = Number.isFinite(n) ? Math.max(5, Math.min(240, Math.trunc(n))) : 60;
+    }
+    const soulEl = document.getElementById("rv-soul-text") as HTMLTextAreaElement | null;
+    if (soulEl && relayVaultSoulAccountId) {
+      const idx = cur.accountProfiles.findIndex((p) => p.accountId === relayVaultSoulAccountId);
+      if (idx >= 0) cur.accountProfiles[idx].soulMd = soulEl.value;
+      else cur.accountProfiles.push({ accountId: relayVaultSoulAccountId, soulMd: soulEl.value, lastBackupAtMs: null });
+    }
+    if (forPersist && snapshot?.settings.relayVault) {
+      const srv = snapshot.settings.relayVault;
+      cur.lastDailyBackupDate = srv.lastDailyBackupDate || "";
+      const srvTs = new Map((srv.accountProfiles || []).map((p) => [p.accountId, p.lastBackupAtMs]));
+      for (const p of cur.accountProfiles) {
+        const sTs = srvTs.get(p.accountId);
+        if (typeof sTs === "number") {
+          p.lastBackupAtMs = Math.max(sTs, p.lastBackupAtMs || 0);
+        }
+      }
+    }
+    relayVaultDraft = cur;
+    relayVaultDraftDirty = true;
+    return cur;
+  };
+
+  const persistVaultDraft = async (cfgToSave?: RelayVaultConfig, msg?: string) => {
+    const cfg = cfgToSave ?? syncVaultDraftFromDom(true);
+    const res = await runAction(async () => {
+      snapshot = await api.saveRelayVaultConfig(cfg);
+      relayVaultDraftDirty = false;
+      relayVaultDraft = null;
+      if (msg) showToast(msg);
+      render();
+      return true;
+    });
+    // Only discard on failure if this was a discrete structural mutation (e.g. chain/rule click),
+    // preserving unsaved text edits (soul.md / paths / tokens) so the user can fix and retry.
+    if (!res && cfgToSave) {
+      relayVaultDraftDirty = false;
+      relayVaultDraft = null;
+      render();
+    }
+  };
+
+  document.querySelectorAll<HTMLElement>("[data-rv-mode]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const cur = syncVaultDraftFromDom(false);
+      const mode = btn.dataset.rvMode as RelayVaultStorageMode;
+      if (mode) {
+        cur.storageMode = mode;
+        relayVaultDraft = cur;
+        relayVaultDraftDirty = true;
+        render();
+      }
+    });
+  });
+
+  ["rv-enabled", "rv-daily-enabled", "rv-daily-hour", "rv-auto-relay", "rv-threshold", "rv-scan-interval"].forEach((id) => {
+    document.getElementById(id)?.addEventListener("change", () => {
+      void persistVaultDraft();
+    });
+  });
+
+  ["rv-local-path", "rv-webdav-subdir", "rv-gd-name", "rv-gd-id", "rv-gd-token", "rv-soul-text"].forEach((id) => {
+    document.getElementById(id)?.addEventListener("input", () => {
+      syncVaultDraftFromDom(false);
+    });
+  });
+
+  document.getElementById("rv-soul-account")?.addEventListener("change", (e) => {
+    syncVaultDraftFromDom(false);
+    relayVaultSoulAccountId = (e.target as HTMLSelectElement).value;
+    render();
+  });
+
+  document.getElementById("btn-rv-pick-folder")?.addEventListener("click", () => {
+    void runAction(async () => {
+      const res = await api.pickRelayVaultFolder();
+      if (res.path) {
+        const cur = syncVaultDraftFromDom(true);
+        cur.localFolderPath = res.path;
+        await persistVaultDraft(cur, bi(`已设置共享目录：${res.path}`, `Vault folder set: ${res.path}`));
+      }
+    });
+  });
+
+  document.getElementById("btn-rv-save")?.addEventListener("click", () => {
+    void persistVaultDraft(undefined, bi("已保存共享记忆库配置", "Shared Vault settings saved"));
+  });
+
+  document.getElementById("btn-rv-backup-all")?.addEventListener("click", () => {
+    void runAction(async () => {
+      const cfg = syncVaultDraftFromDom(true);
+      snapshot = await api.saveRelayVaultConfig(cfg);
+      relayVaultDraftDirty = false;
+      relayVaultDraft = null;
+      const res = await api.backupRelayVaultNow(null);
+      snapshot = res.snapshot;
+      showToast(res.message);
+      render();
+    });
+  });
+
+  document.getElementById("btn-rv-backup-one")?.addEventListener("click", () => {
+    void runAction(async () => {
+      const cfg = syncVaultDraftFromDom(true);
+      snapshot = await api.saveRelayVaultConfig(cfg);
+      relayVaultDraftDirty = false;
+      relayVaultDraft = null;
+      const res = await api.backupRelayVaultNow(relayVaultSoulAccountId);
+      snapshot = res.snapshot;
+      showToast(res.message);
+      render();
+    });
+  });
+
+  document.getElementById("rv-peer-reader")?.addEventListener("change", (e) => {
+    relayVaultPeerReaderId = (e.target as HTMLSelectElement).value;
+  });
+  document.getElementById("rv-peer-source")?.addEventListener("change", (e) => {
+    relayVaultPeerSourceId = (e.target as HTMLSelectElement).value;
+  });
+  document.getElementById("btn-rv-add-peer")?.addEventListener("click", () => {
+    const readerId = (document.getElementById("rv-peer-reader") as HTMLSelectElement | null)?.value || relayVaultPeerReaderId;
+    const sourceId = (document.getElementById("rv-peer-source") as HTMLSelectElement | null)?.value || relayVaultPeerSourceId;
+    if (!readerId || !sourceId || readerId === sourceId) {
+      showToast(bi("接收账号与来源账号不能相同", "Reader and source accounts must differ"), true);
+      return;
+    }
+    const includeSoul = (document.getElementById("rv-chk-soul") as HTMLInputElement | null)?.checked ?? true;
+    const includeSkills = (document.getElementById("rv-chk-skills") as HTMLInputElement | null)?.checked ?? true;
+    const includeAgents = (document.getElementById("rv-chk-agents") as HTMLInputElement | null)?.checked ?? true;
+    const includeTasks = (document.getElementById("rv-chk-tasks") as HTMLInputElement | null)?.checked ?? true;
+    if (!includeSoul && !includeSkills && !includeAgents && !includeTasks) {
+      showToast(bi("请至少勾选一项要共享的内容（soul / skills / agents / tasks）", "Select at least one item to share"), true);
+      return;
+    }
+    const cur = syncVaultDraftFromDom(true);
+    const existingIdx = cur.peerRules.findIndex(
+      (r) => r.readerAccountId === readerId && r.sourceAccountId === sourceId
+    );
+    const nextRules = cur.peerRules.map((r) => ({ ...r }));
+    if (existingIdx >= 0) {
+      nextRules[existingIdx] = {
+        ...nextRules[existingIdx],
+        includeSoul,
+        includeSkills,
+        includeAgents,
+        includeTasks,
+      };
+    } else {
+      const newRule: RelayVaultPeerRule = {
+        id: `peer-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`,
+        readerAccountId: readerId,
+        sourceAccountId: sourceId,
+        includeSoul,
+        includeSkills,
+        includeAgents,
+        includeTasks,
+      };
+      nextRules.push(newRule);
+    }
+    void persistVaultDraft(
+      { ...cur, peerRules: nextRules },
+      existingIdx >= 0
+        ? bi("已更新该组账号互读规则", "Updated peer sharing rule")
+        : bi("已添加账号互读共享规则", "Added peer sharing rule")
+    );
+  });
+
+  document.querySelectorAll<HTMLElement>("[data-rv-peer-del]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const id = btn.dataset.rvPeerDel;
+      if (!id) return;
+      const cur = syncVaultDraftFromDom(true);
+      const nextRules = cur.peerRules.filter((r) => r.id !== id);
+      void persistVaultDraft({ ...cur, peerRules: nextRules }, bi("已删除互读规则", "Removed peer rule"));
+    });
+  });
+
+  document.querySelectorAll<HTMLElement>("[data-rv-peer-inject]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const id = btn.dataset.rvPeerInject;
+      const autoSub = btn.dataset.auto === "1";
+      if (!id) return;
+      void runAction(async () => {
+        if (relayVaultDraftDirty) {
+          snapshot = await api.saveRelayVaultConfig(syncVaultDraftFromDom(true));
+          relayVaultDraftDirty = false;
+          relayVaultDraft = null;
+        }
+        const res = await api.readPeerVaultAndInject(id, autoSub);
+        snapshot = res.snapshot;
+        showToast(res.message, !res.injected);
+        render();
+      });
+    });
+  });
+
+  document.getElementById("btn-rv-chain-add")?.addEventListener("click", () => {
+    const sel = document.getElementById("rv-chain-add-select") as HTMLSelectElement | null;
+    const accId = sel?.value;
+    if (!accId) return;
+    const cur = syncVaultDraftFromDom(true);
+    if (!cur.relayChainAccountIds.includes(accId)) {
+      const nextChain = [...cur.relayChainAccountIds, accId];
+      void persistVaultDraft({ ...cur, relayChainAccountIds: nextChain }, bi("已加入接力链", "Added to relay chain"));
+    }
+  });
+
+  document.querySelectorAll<HTMLElement>("[data-rv-chain-move]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const accId = btn.dataset.rvChainMove;
+      const dir = Number(btn.dataset.dir || 0);
+      if (!accId || !dir) return;
+      const cur = syncVaultDraftFromDom(true);
+      const idx = cur.relayChainAccountIds.indexOf(accId);
+      const nextIdx = idx + dir;
+      if (idx < 0 || nextIdx < 0 || nextIdx >= cur.relayChainAccountIds.length) return;
+      const copy = [...cur.relayChainAccountIds];
+      [copy[idx], copy[nextIdx]] = [copy[nextIdx], copy[idx]];
+      void persistVaultDraft({ ...cur, relayChainAccountIds: copy });
+    });
+  });
+
+  document.querySelectorAll<HTMLElement>("[data-rv-chain-rm]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const accId = btn.dataset.rvChainRm;
+      if (!accId) return;
+      const cur = syncVaultDraftFromDom(true);
+      const nextChain = cur.relayChainAccountIds.filter((id) => id !== accId);
+      void persistVaultDraft({ ...cur, relayChainAccountIds: nextChain }, bi("已移出接力链", "Removed from relay chain"));
+    });
+  });
+
+  document.getElementById("rv-manual-source")?.addEventListener("change", (e) => {
+    relayVaultManualSourceId = (e.target as HTMLSelectElement).value;
+  });
+
+  document.getElementById("btn-rv-trigger-handoff")?.addEventListener("click", () => {
+    const srcId = (document.getElementById("rv-manual-source") as HTMLSelectElement | null)?.value || relayVaultManualSourceId;
+    if (!srcId) return;
+    void runAction(async () => {
+      if (relayVaultDraftDirty) {
+        snapshot = await api.saveRelayVaultConfig(syncVaultDraftFromDom(true));
+        relayVaultDraftDirty = false;
+        relayVaultDraft = null;
+      }
+      const res = await api.triggerEmergencyRelay(srcId, null, "手动触发任务接力");
+      snapshot = res.snapshot;
+      showToast(res.message, !res.dispatched);
+      render();
+    });
+  });
+
+  document.getElementById("btn-rv-scan-now")?.addEventListener("click", () => {
+    void runAction(async () => {
+      if (relayVaultDraftDirty) {
+        snapshot = await api.saveRelayVaultConfig(syncVaultDraftFromDom(true));
+        relayVaultDraftDirty = false;
+        relayVaultDraft = null;
+      }
+      const res = await api.scanEmergencyHandoffNow(true);
+      snapshot = res.snapshot;
+      showToast(res.message);
+      render();
+    });
+  });
+
+  document.getElementById("set-auto-updates")?.addEventListener("change", (e) => {
+    void runAction(() => api.updateSettings({ autoCheckUpdates: (e.target as HTMLInputElement).checked }));
+  });
+  document.getElementById("set-auto-approve")?.addEventListener("change", (e) => {
+    void runAction(() => api.updateSettings({ autoApprove: (e.target as HTMLInputElement).checked }));
+  });
+  document.getElementById("set-auto-approve-mode")?.addEventListener("change", (e) => {
+    const preferSingleAllow = (e.target as HTMLSelectElement).value !== "always";
+    void runAction(() => api.updatePluginConfig("builtin-auto-approve", { preferSingleAllow }));
+  });
+  document.getElementById("set-same-proxy-limit")?.addEventListener("change", (e) => {
+    const val = Number((e.target as HTMLSelectElement).value);
+    void runAction(() =>
+      api.updateSettings({
+        sameProxyWarmLimit: val,
+        isolateSameProxyKeepAlive: val <= 1,
+      })
+    );
+  });
+  document.getElementById("set-pause-bg-conns")?.addEventListener("change", (e) => {
+    void runAction(() =>
+      api.updateSettings({ pauseBackgroundConnections: (e.target as HTMLInputElement).checked })
+    );
+  });
+  document.getElementById("btn-free-bg-memory")?.addEventListener("click", () => {
+    void runAction(async () => {
+      const res = await api.freeBackgroundMemory();
+      showToast(
+        res.freed > 0
+          ? `已释放 ${res.freed} 个后台容器内存`
+          : "暂无可释放的后台容器"
+      );
+    });
+  });
+  document.getElementById("set-desktop-notify")?.addEventListener("change", (e) => {
+    void runAction(() =>
+      api.updateSettings({ desktopNotifications: (e.target as HTMLInputElement).checked })
+    );
+  });
+  document.getElementById("set-tray")?.addEventListener("change", (e) => {
+    void runAction(() => api.updateSettings({ minimizeToTray: (e.target as HTMLInputElement).checked }));
+  });
+  document.getElementById("set-sync-interval")?.addEventListener("change", (e) => {
+    void runAction(() =>
+      api.updateSettings({ silentSyncIntervalMins: Number((e.target as HTMLSelectElement).value) })
+    );
+  });
+  document.getElementById("set-language")?.addEventListener("change", (e) => {
+    const next = (e.target as HTMLSelectElement).value as LanguageMode;
+    languagePref = next;
+    saveLanguagePref(next);
+    render();
+  });
+  document.getElementById("set-theme")?.addEventListener("change", (e) => {
+    void runAction(() =>
+      api.updateSettings({ theme: (e.target as HTMLSelectElement).value as "system" | "light" | "dark" })
+    );
+  });
+  document.getElementById("btn-save-adapters")?.addEventListener("click", () => {
+    const raw = (document.getElementById("site-adapters-json") as HTMLTextAreaElement)?.value || "";
+    void runAction(() => api.saveSiteAdapterOverrides(raw));
+  });
+  document.getElementById("btn-reset-adapters")?.addEventListener("click", () => {
+    void runAction(() => api.resetSiteAdapterOverrides());
+  });
+
+  const closeCurrentModal = () => {
+    if (modal?.kind === "update" && snapshot?.updateState?.hasUpdate && snapshot.updateState.latestVersion) {
+      rememberDismissedUpdateVersion(snapshot.updateState.latestVersion);
+    }
+    void openModal(null);
+  };
+  document.getElementById("btn-close-modal")?.addEventListener("click", closeCurrentModal);
+  document.getElementById("btn-cancel-modal")?.addEventListener("click", closeCurrentModal);
+  document.getElementById("modal-backdrop")?.addEventListener("click", (e) => {
+    if (e.target === e.currentTarget) closeCurrentModal();
+  });
+
+  if (modal?.kind === "relay") {
+    const rm = modal;
+    const cfg = snapshot?.settings.relay;
+    document.getElementById("btn-relay-toggle")?.addEventListener("click", () => {
+      const nextEnabled = !(cfg?.enabled);
+      void runAction(() => api.updateRelayConfig({ enabled: nextEnabled }));
+    });
+    document.getElementById("btn-relay-tab-lan")?.addEventListener("click", () => {
+      rm.tab = "lan";
+      render();
+    });
+    document.getElementById("btn-relay-tab-remote")?.addEventListener("click", () => {
+      rm.tab = "remote";
+      render();
+    });
+    document.getElementById("m-relay-lan-select")?.addEventListener("change", (e) => {
+      rm.selectedLanIdx = Number((e.target as HTMLSelectElement).value) || 0;
+      render();
+    });
+    document.getElementById("m-relay-port")?.addEventListener("input", (e) => {
+      rm.portInput = (e.target as HTMLInputElement).value;
+    });
+    document.getElementById("btn-save-relay-port")?.addEventListener("click", () => {
+      const p = Number(rm.portInput);
+      if (!Number.isFinite(p) || p < 1024 || p > 65535) {
+        showToast("端口范围需在 1024 ~ 65535 之间", true);
+        return;
+      }
+      void runAction(() => api.updateRelayConfig({ port: Math.round(p) }));
+    });
+    const runRelayTest = async (targetUrl: string): Promise<void> => {
+      const clean = targetUrl.trim();
+      if (!clean) {
+        rm.diagResult = {
+          ok: false,
+          normalizedUrl: "",
+          summary: "请先输入中继地址",
+          hint: "填好 Cloudflare Worker 地址后再点测试，或点下方排障助手粘贴部署日志。",
+          steps: [],
+        };
+        render();
+        return;
+      }
+      rm.testing = true;
+      render();
+      try {
+        const res = await api.testRelayEndpoint(clean);
+        if (modal !== rm) return;
+        rm.diagResult = res;
+        if (res.normalizedUrl) {
+          rm.relayUrlInput = res.normalizedUrl;
+        }
+        showToast(res.ok ? res.summary : `检测未通过：${res.summary}`, !res.ok);
+      } catch (err) {
+        if (modal !== rm) return;
+        rm.diagResult = {
+          ok: false,
+          normalizedUrl: clean,
+          summary: "检测执行失败",
+          hint: String((err as Error)?.message || err),
+          steps: [],
+        };
+      } finally {
+        rm.testing = false;
+        if (modal === rm) render();
+      }
+    };
+    document.getElementById("m-relay-url")?.addEventListener("input", (e) => {
+      rm.relayUrlInput = (e.target as HTMLInputElement).value;
+    });
+    document.getElementById("btn-test-relay-url")?.addEventListener("click", () => {
+      void runRelayTest(rm.relayUrlInput);
+    });
+    document.getElementById("btn-save-relay-url")?.addEventListener("click", () => {
+      const url = rm.relayUrlInput.trim();
+      void (async () => {
+        await runAction(() => api.updateRelayConfig({ relayUrl: url, enabled: true }));
+        if (url) {
+          await runRelayTest(url);
+        } else {
+          rm.diagResult = null;
+          render();
+        }
+      })();
+    });
+    document.getElementById("btn-toggle-troubleshoot")?.addEventListener("click", () => {
+      rm.troubleshootOpen = !rm.troubleshootOpen;
+      render();
+    });
+    document.getElementById("m-relay-troubleshoot")?.addEventListener("input", (e) => {
+      rm.troubleshootInput = (e.target as HTMLTextAreaElement).value;
+    });
+    document.getElementById("btn-run-troubleshoot")?.addEventListener("click", () => {
+      const outcome = diagnoseRelayLogText(rm.troubleshootInput || "");
+      rm.troubleshootOutcome = outcome;
+      if (outcome.extractedUrl) {
+        rm.relayUrlInput = outcome.extractedUrl;
+        render();
+        void runRelayTest(outcome.extractedUrl);
+      } else {
+        render();
+      }
+    });
+    document.getElementById("btn-copy-fix-cmd")?.addEventListener("click", (e) => {
+      const cmd = (e.currentTarget as HTMLElement).dataset.cmd || "";
+      if (cmd) {
+        void navigator.clipboard?.writeText(cmd).catch(() => {});
+        showToast("已复制修复命令到剪贴板");
+      }
+    });
+    document.getElementById("btn-copy-lan-pair")?.addEventListener("click", () => {
+      const lanUrls = snapshot?.relayState?.lanUrls || [];
+      const base = lanUrls[Math.min(rm.selectedLanIdx, Math.max(0, lanUrls.length - 1))] || "";
+      const link = base && cfg?.token ? `${base}/#pair=${cfg.token}` : snapshot?.relayState?.pairUrl || "";
+      if (link) {
+        void navigator.clipboard?.writeText(link).catch(() => {});
+        showToast("已复制局域网配对链接");
+      }
+    });
+    document.getElementById("btn-open-lan-preview")?.addEventListener("click", () => {
+      const lanUrls = snapshot?.relayState?.lanUrls || [];
+      const base = lanUrls[Math.min(rm.selectedLanIdx, Math.max(0, lanUrls.length - 1))] || "";
+      const link = base && cfg?.token ? `${base}/#pair=${cfg.token}` : snapshot?.relayState?.pairUrl || "";
+      if (link) void runAction(() => api.openExternalUrl(link));
+    });
+    document.getElementById("btn-copy-remote-pair")?.addEventListener("click", () => {
+      const link = snapshot?.relayState?.remotePairUrl || "";
+      if (link) {
+        void navigator.clipboard?.writeText(link).catch(() => {});
+        showToast("已复制公网加密配对链接");
+      }
+    });
+    document.getElementById("btn-reset-relay-secrets")?.addEventListener("click", () => {
+      if (!confirm("确定要重置配对密钥吗？旧二维码与已配对的手机将立即断开，需要重新扫码。")) return;
+      void runAction(() => api.resetRelaySecrets());
+    });
+  }
+
+  if (modal?.kind === "downloads") {
+    document.querySelectorAll<HTMLElement>("[data-cancel-download]").forEach((el) => {
+      el.onclick = () => void runAction(() => api.cancelDownload(el.dataset.cancelDownload!));
+    });
+    document.querySelectorAll<HTMLElement>("[data-reveal-download]").forEach((el) => {
+      el.onclick = () => void runAction(() => api.revealDownload(el.dataset.revealDownload!));
+    });
+    document.getElementById("btn-open-downloads-dir")?.addEventListener("click", () => {
+      void runAction(() => api.revealDownload(""));
+    });
+    document.getElementById("btn-clear-downloads")?.addEventListener("click", () => {
+      void runAction(async () => {
+        await api.clearFinishedDownloads();
+        if ((snapshot?.downloads || []).length === 0) await openModal(null);
+      });
+    });
+  }
+
+  if (modal?.kind === "update") {
+    document.getElementById("btn-dismiss-update-later")?.addEventListener("click", closeCurrentModal);
+    document.getElementById("btn-modal-recheck")?.addEventListener("click", () => {
+      void runAction(() => api.checkForUpdates(false));
+    });
+    document.getElementById("btn-install-update-now")?.addEventListener("click", () => {
+      void runAction(() => api.installUpdate());
+    });
+    document.getElementById("btn-open-release-url")?.addEventListener("click", () => {
+      const url = snapshot?.updateState?.releaseUrl;
+      if (url) void runAction(() => api.openExternalUrl(url));
+    });
+  }
+
+  if (modal?.kind === "account") {
+    const m = modal;
+    const syncAccountModalDraft = () => {
+      m.alias = (document.getElementById("m-acc-alias") as HTMLInputElement)?.value || "";
+      m.email = (document.getElementById("m-acc-email") as HTMLInputElement)?.value || m.email || "";
+      m.note = (document.getElementById("m-acc-note") as HTMLInputElement)?.value || "";
+      m.tags = (document.getElementById("m-acc-tags") as HTMLInputElement)?.value || "";
+      const rawPx = (document.getElementById("m-acc-proxy") as HTMLInputElement)?.value || "";
+      m.proxyUrl = normalizeProxyInput(rawPx);
+      m.timezone = ((document.getElementById("m-acc-tz") as HTMLInputElement)?.value || "").trim();
+      m.cookieText = (document.getElementById("m-acc-cookie") as HTMLTextAreaElement)?.value || "";
+    };
+
+    const proxyInputEl = document.getElementById("m-acc-proxy") as HTMLInputElement | null;
+    const proxySelectEl = document.getElementById("m-acc-proxy-select") as HTMLSelectElement | null;
+    proxySelectEl?.addEventListener("change", () => {
+      const val = proxySelectEl.value;
+      if (val === "__custom__") {
+        proxyInputEl?.focus();
+        return;
+      }
+      if (proxyInputEl) proxyInputEl.value = val;
+      m.proxyUrl = val;
+    });
+    proxyInputEl?.addEventListener("input", () => {
+      if (proxySelectEl) {
+        const matched = Array.from(proxySelectEl.options).some((o) => o.value === proxyInputEl.value);
+        proxySelectEl.value = matched ? proxyInputEl.value : "__custom__";
+      }
+    });
+    proxyInputEl?.addEventListener("blur", () => {
+      const normalized = normalizeProxyInput(proxyInputEl.value);
+      if (normalized !== proxyInputEl.value) {
+        proxyInputEl.value = normalized;
+      }
+      m.proxyUrl = normalized;
+      if (proxySelectEl) {
+        const matched = Array.from(proxySelectEl.options).some((o) => o.value === normalized);
+        proxySelectEl.value = matched ? normalized : "__custom__";
+      }
+    });
+
+    const tzSelectEl = document.getElementById("m-acc-tz-select") as HTMLSelectElement | null;
+    const tzInputEl = document.getElementById("m-acc-tz") as HTMLInputElement | null;
+    tzSelectEl?.addEventListener("change", () => {
+      const val = tzSelectEl.value;
+      if (val === "__custom__") {
+        if (tzInputEl) {
+          tzInputEl.style.display = "block";
+          tzSelectEl.style.marginBottom = "6px";
+          tzInputEl.focus();
+        }
+        return;
+      }
+      if (tzInputEl) {
+        tzInputEl.value = val;
+        tzInputEl.style.display = "none";
+        tzSelectEl.style.marginBottom = "0";
+      }
+      m.timezone = val;
+    });
+
+    document.getElementById("btn-test-proxy")?.addEventListener("click", () => {
+      syncAccountModalDraft();
+      const proxy = m.proxyUrl;
+      m.proxyTestMsg = bi("正在测速…", "Testing…");
+      render();
+      void runAction(async () => {
+        const res = await api.testProxy(proxy);
+        if (modal !== m) return;
+        m.proxyTestMsg = res.message;
+        render();
+      });
+    });
+
+    document.getElementById("btn-submit-account")?.addEventListener("click", () => {
+      const alias = (document.getElementById("m-acc-alias") as HTMLInputElement)?.value || "";
+      const emailEl = document.getElementById("m-acc-email") as HTMLInputElement | null;
+      const email = emailEl ? emailEl.value.trim() : undefined;
+      const note = (document.getElementById("m-acc-note") as HTMLInputElement)?.value || "";
+      const tagsRaw = (document.getElementById("m-acc-tags") as HTMLInputElement)?.value || "";
+      const tags = tagsRaw
+        .split(/[,，、;；]+/)
+        .map((t) => t.trim())
+        .filter(Boolean);
+      const proxyUrl = normalizeProxyInput(
+        (document.getElementById("m-acc-proxy") as HTMLInputElement)?.value || ""
+      );
+      const tzSelVal = (document.getElementById("m-acc-tz-select") as HTMLSelectElement | null)?.value;
+      const tzRaw =
+        tzSelVal !== undefined && tzSelVal !== "__custom__"
+          ? tzSelVal
+          : ((document.getElementById("m-acc-tz") as HTMLInputElement)?.value || "").trim();
+      const timezone = tzRaw;
+      const cookieText = (document.getElementById("m-acc-cookie") as HTMLTextAreaElement)?.value || "";
+      void runAction(async () => {
+        if (m.editingId) {
+          await api.updateAccount({
+            accountId: m.editingId,
+            alias,
+            email: emailEl ? (email || null) : undefined,
+            note,
+            tags,
+            proxyUrl: proxyUrl || null,
+            timezone: timezone || null,
+            cookieText: cookieText || undefined,
+          });
+        } else {
+          await api.createAccount({ alias, note, tags, proxyUrl, timezone, cookieText });
+        }
+        await openModal(null);
+      });
+    });
+  }
+
+  if (modal?.kind === "quick_prompts") {
+    const m = modal;
+    document.querySelectorAll<HTMLElement>("[data-edit-prompt]").forEach((el) => {
+      el.onclick = () => {
+        const qp = (snapshot?.quickPrompts || []).find((p) => p.id === el.dataset.editPrompt);
+        if (!qp) return;
+        m.editingId = qp.id;
+        m.label = qp.label;
+        m.content = qp.content;
+        render();
+      };
+    });
+    document.querySelectorAll<HTMLElement>("[data-delete-prompt]").forEach((el) => {
+      el.onclick = () => {
+        const id = el.dataset.deletePrompt!;
+        void runAction(async () => {
+          await api.deleteQuickPrompt(id);
+          if (m.editingId === id) {
+            m.editingId = null;
+            m.label = "";
+            m.content = "";
+          }
+          render();
+        });
+      };
+    });
+    document.getElementById("btn-submit-prompt")?.addEventListener("click", () => {
+      const label = (document.getElementById("m-qp-label") as HTMLInputElement)?.value || "";
+      const content = (document.getElementById("m-qp-content") as HTMLTextAreaElement)?.value || "";
+      void runAction(async () => {
+        await api.upsertQuickPrompt({ id: m.editingId || undefined, label, content });
+        m.editingId = null;
+        m.label = "";
+        m.content = "";
+        render();
+      });
+    });
+  }
+
+  if (modal?.kind === "group") {
+    const m = modal;
+    const syncOrderedMembers = (): MemberKey[] => {
+      const validIds = new Set<string>();
+      document.querySelectorAll<HTMLInputElement>("[data-grp-member]").forEach((cb) => {
+        if (cb.dataset.grpMember) validIds.add(cb.dataset.grpMember);
+      });
+      return filterValidMembers(m.members, validIds);
+    };
+    const syncNameDraft = () => {
+      const curNameInput = (document.getElementById("m-grp-name") as HTMLInputElement | null)?.value;
+      if (typeof curNameInput === "string") m.name = curNameInput;
+    };
+    document.querySelectorAll<HTMLInputElement>("[data-grp-member]").forEach((cb) => {
+      cb.addEventListener("change", () => {
+        syncNameDraft();
+        const [kind, id] = cb.dataset.grpMember!.split(":") as [MemberKind, string];
+        m.members = toggleOrderedMember(m.members, { kind, id }, cb.checked);
+        render();
+      });
+    });
+    document.querySelectorAll<HTMLElement>("[data-promote-member]").forEach((btn) => {
+      btn.onclick = (e) => {
+        e.preventDefault();
+        e.stopPropagation();
+        syncNameDraft();
+        const [kind, id] = btn.dataset.promoteMember!.split(":") as [MemberKind, string];
+        m.members = promoteOrderedMember(m.members, { kind, id });
+        render();
+      };
+    });
+    document.querySelectorAll<HTMLElement>("[data-modal-tpl]").forEach((el) => {
+      el.onclick = () => {
+        const tpl = GROUP_SCENARIO_TEMPLATES.find((t) => t.id === el.dataset.modalTpl);
+        if (!tpl) return;
+        const isEn = resolveLang(languagePref) === "en-US";
+        syncNameDraft();
+        m.members = syncOrderedMembers();
+        if (m.templateId === tpl.id) {
+          m.templateId = null;
+          m.workflowMode = undefined;
+          m.sharedContext = undefined;
+        } else {
+          m.templateId = tpl.id;
+          m.name = isEn ? tpl.nameEn : tpl.nameZh;
+          m.workflowMode = tpl.workflowMode;
+          m.sharedContext = tpl.sharedContext;
+        }
+        render();
+      };
+    });
+    document.getElementById("btn-submit-group")?.addEventListener("click", () => {
+      const name = (document.getElementById("m-grp-name") as HTMLInputElement)?.value || "";
+      const members = syncOrderedMembers();
+      const tpl = m.templateId
+        ? GROUP_SCENARIO_TEMPLATES.find((t) => t.id === m.templateId) || null
+        : null;
+      void runAction(async () => {
+        if (m.editingId) {
+          await api.updateGroupChat(m.editingId, name, members);
+        } else {
+          selectedGroupTargets = [];
+          selectedAutoChannels = [];
+          const nextSnap = await api.createGroupChat(name, members);
+          if (tpl) {
+            const newId =
+              nextSnap.activeGroupId || nextSnap.groupChats[nextSnap.groupChats.length - 1]?.id;
+            if (newId) {
+              await api.updateGroupWorkflow(newId, tpl.workflowMode, 2);
+              await api.updateGroupKnowledge({
+                groupId: newId,
+                sharedContext: tpl.sharedContext,
+                sharedSkills: [],
+                memberRoles: applyGroupTemplateToMembers(tpl, members),
+              });
+            }
+          }
+        }
+        await openModal(null);
+      });
+    });
+  }
+
+  if (modal?.kind === "group_share") {
+    const m = modal;
+    document.querySelectorAll<HTMLElement>("[data-share-scope]").forEach((el) => {
+      el.onclick = () => {
+        const nextScope = el.dataset.shareScope as "latest_round" | "all";
+        if (m.scope === nextScope) return;
+        m.scope = nextScope;
+        void refreshGroupSharePreview();
+      };
+    });
+    document.querySelectorAll<HTMLElement>("[data-share-theme]").forEach((el) => {
+      el.onclick = () => {
+        const nextTheme = el.dataset.shareTheme as "light" | "dark";
+        if (m.theme === nextTheme) return;
+        m.theme = nextTheme;
+        void refreshGroupSharePreview();
+      };
+    });
+    document.getElementById("share-redact-cb")?.addEventListener("change", (e) => {
+      m.redactEmails = (e.target as HTMLInputElement).checked;
+      void refreshGroupSharePreview();
+    });
+    document.getElementById("btn-share-save-img")?.addEventListener("click", () => {
+      if (m.rendering || !m.previewDataUrl) return;
+      const g = snapshot?.groupChats.find((x) => x.id === m.groupId);
+      const suggested = `${(g?.name || "muse-group").replace(/\s+/g, "-")}-${Date.now().toString().slice(-5)}.png`;
+      void runAction(async () => {
+        await api.saveGroupShareImage(m.previewDataUrl, suggested);
+      });
+    });
+    document.getElementById("btn-share-copy-img")?.addEventListener("click", () => {
+      if (m.rendering || !m.previewDataUrl) return;
+      const snapshotDataUrl = m.previewDataUrl;
+      void (async () => {
+        try {
+          const resp = await fetch(snapshotDataUrl);
+          const blob = await resp.blob();
+          const ClipboardItemCtor = (window as unknown as { ClipboardItem?: typeof ClipboardItem }).ClipboardItem;
+          if (ClipboardItemCtor && navigator.clipboard?.write) {
+            await navigator.clipboard.write([new ClipboardItemCtor({ "image/png": blob })]);
+            showToast(bi("已复制高清长图到剪贴板", "PNG copied to clipboard"));
+          } else {
+            showToast(bi("当前环境不支持直接复制图片，请点击「保存 PNG」", "Clipboard image write unavailable — use Save PNG"), true);
+          }
+        } catch {
+          showToast(bi("复制图片失败，请点击「保存 PNG」直接保存", "Copy failed — use Save PNG instead"), true);
+        }
+      })();
+    });
+  }
+
+  if (modal?.kind === "image_preview") {
+    const m = modal;
+    document.getElementById("btn-lightbox-save")?.addEventListener("click", () => {
+      void runAction(async () => {
+        const pngUrl = await convertDataUrlToPng(m.src);
+        const suggested = (m.name || "muse-image.png").replace(/\.[a-z0-9]+$/i, "") + ".png";
+        await api.saveGroupShareImage(pngUrl, suggested);
+      });
+    });
+  }
+
+  if (modal?.kind === "external_agents") {
+    const m = modal;
+    document.getElementById("m-ext-kind")?.addEventListener("change", (e) => {
+      m.agentKind = (e.target as HTMLSelectElement).value as ExternalAgentKind;
+      render();
+    });
+    document.querySelectorAll<HTMLElement>("[data-ext-preset]").forEach((el) => {
+      el.onclick = () => {
+        const p = el.dataset.extPreset;
+        if (p === "openai") Object.assign(m, { agentKind: "openai_api", name: "GPT-4o", baseUrl: "https://api.openai.com/v1", model: "gpt-4o" });
+        if (p === "deepseek") Object.assign(m, { agentKind: "openai_api", name: "DeepSeek", baseUrl: "https://api.deepseek.com/v1", model: "deepseek-chat" });
+        if (p === "ollama") Object.assign(m, { agentKind: "openai_api", name: "Ollama-Qwen", baseUrl: "http://127.0.0.1:11434/v1", model: "qwen2.5:14b" });
+        if (p === "claude") Object.assign(m, { agentKind: "local_cli", name: "Claude-Code", command: "claude", args: "-p" });
+        if (p === "codex") Object.assign(m, { agentKind: "local_cli", name: "Codex-CLI", command: "codex", args: "exec {prompt}" });
+        render();
+      };
+    });
+    document.querySelectorAll<HTMLElement>("[data-del-ext]").forEach((el) => {
+      el.onclick = () => {
+        const id = el.dataset.delExt!;
+        void runAction(async () => {
+          await api.deleteExternalAgent(id);
+          render();
+        });
+      };
+    });
+    document.getElementById("btn-submit-ext")?.addEventListener("click", () => {
+      const name = (document.getElementById("m-ext-name") as HTMLInputElement)?.value || "";
+      const baseUrl = (document.getElementById("m-ext-url") as HTMLInputElement)?.value || "";
+      const model = (document.getElementById("m-ext-model") as HTMLInputElement)?.value || "";
+      const apiKey = (document.getElementById("m-ext-key") as HTMLInputElement)?.value || "";
+      const command = (document.getElementById("m-ext-cmd") as HTMLInputElement)?.value || "";
+      const argsRaw = (document.getElementById("m-ext-args") as HTMLInputElement)?.value || "";
+      const workdir = (document.getElementById("m-ext-workdir") as HTMLInputElement)?.value || "";
+      void runAction(async () => {
+        await api.upsertExternalAgent({
+          kind: m.agentKind,
+          name,
+          baseUrl,
+          apiKey,
+          model,
+          command,
+          args: argsRaw.split(/\s+/).filter(Boolean),
+          workdir: workdir || null,
+        });
+        m.name = "";
+        render();
+      }, "已添加外部 Agent");
+    });
+  }
+
+  if (modal?.kind === "group_knowledge") {
+    const m = modal;
+    const syncDrafts = () => {
+      const ctxEl = document.getElementById("m-gk-ctx") as HTMLTextAreaElement | null;
+      if (ctxEl) m.sharedContext = ctxEl.value;
+      document.querySelectorAll<HTMLInputElement>("[data-gk-role]").forEach((inp) => {
+        m.memberRoles[inp.dataset.gkRole!] = inp.value;
+      });
+    };
+    document.querySelectorAll<HTMLElement>("[data-gk-tab]").forEach((el) => {
+      el.onclick = () => {
+        syncDrafts();
+        m.tab = el.dataset.gkTab as "context" | "skills" | "roles";
+        render();
+      };
+    });
+    document.querySelectorAll<HTMLElement>("[data-gk-import-skill]").forEach((el) => {
+      el.onclick = () => {
+        const sk = snapshot?.skills.find((s) => s.id === el.dataset.gkImportSkill);
+        if (!sk) return;
+        m.sharedSkills.push({
+          id: crypto.randomUUID(),
+          name: sk.name,
+          description: sk.description,
+          content: sk.content,
+          enabled: true,
+          globalSkillId: sk.id,
+        });
+        render();
+      };
+    });
+    document.querySelectorAll<HTMLInputElement>("[data-gk-toggle-skill]").forEach((el) => {
+      el.onchange = () => {
+        const idx = Number(el.dataset.gkToggleSkill);
+        if (m.sharedSkills[idx]) m.sharedSkills[idx].enabled = el.checked;
+      };
+    });
+    document.querySelectorAll<HTMLElement>("[data-gk-del-skill]").forEach((el) => {
+      el.onclick = () => {
+        m.sharedSkills.splice(Number(el.dataset.gkDelSkill), 1);
+        render();
+      };
+    });
+    document.getElementById("btn-submit-gk")?.addEventListener("click", () => {
+      syncDrafts();
+      const memberRoles = Object.entries(m.memberRoles)
+        .filter(([, role]) => role.trim())
+        .map(([keyStr, role]) => {
+          const [kind, id] = keyStr.split(":") as [MemberKind, string];
+          return { member: { kind, id }, role };
+        });
+      void runAction(async () => {
+        await api.updateGroupKnowledge({
+          groupId: m.groupId,
+          sharedContext: m.sharedContext,
+          sharedSkills: m.sharedSkills,
+          memberRoles,
+        });
+        await openModal(null);
+      }, "已保存群聊知识与技能");
+    });
+  }
+
+  if (modal?.kind === "skill_editor") {
+    const m = modal;
+    document.getElementById("btn-submit-skill")?.addEventListener("click", () => {
+      void runAction(async () => {
+        await api.upsertSkill({
+          id: m.editingId || undefined,
+          name: (document.getElementById("m-sk-name") as HTMLInputElement).value,
+          slug: (document.getElementById("m-sk-slug") as HTMLInputElement).value,
+          category: (document.getElementById("m-sk-cat") as HTMLInputElement).value,
+          scope: (document.getElementById("m-sk-scope") as HTMLSelectElement).value as SkillScope,
+          description: (document.getElementById("m-sk-desc") as HTMLInputElement).value,
+          content: (document.getElementById("m-sk-content") as HTMLTextAreaElement).value,
+        });
+        await openModal(null);
+      }, "已保存 Skill");
+    });
+  }
+
+  if (modal?.kind === "plugin_install") {
+    const m = modal;
+    document.getElementById("btn-fill-sample-plugin")?.addEventListener("click", () => {
+      m.rawJson = SAMPLE_CUSTOM_PLUGIN_MANIFEST;
+      render();
+    });
+    document.getElementById("btn-submit-plugin")?.addEventListener("click", () => {
+      const raw = (document.getElementById("m-pl-json") as HTMLTextAreaElement).value;
+      void runAction(async () => {
+        await api.installCustomPlugin(raw);
+        await openModal(null);
+      });
+    });
+  }
+
+  if (modal?.kind === "plugin_config") {
+    const m = modal;
+    document.getElementById("btn-submit-plugin-cfg")?.addEventListener("click", () => {
+      void runAction(async () => {
+        if (m.pluginId === "builtin-auto-approve") {
+          const cooldownMs = Number((document.getElementById("m-pc-cooldown") as HTMLInputElement).value || 4000);
+          const extraDangerKeywords = (document.getElementById("m-pc-danger") as HTMLInputElement).value || "";
+          const preferAlways = (document.getElementById("m-pc-prefer-always") as HTMLInputElement)?.checked ?? false;
+          const allowAllPermissions = (document.getElementById("m-pc-allow-all") as HTMLInputElement)?.checked ?? false;
+          await api.updatePluginConfig(m.pluginId, {
+            cooldownMs,
+            extraDangerKeywords,
+            preferSingleAllow: !preferAlways,
+            allowAllPermissions,
+          });
+        } else if (m.pluginId === "builtin-quota-keepalive") {
+          const intervalMins = Number((document.getElementById("m-pc-interval") as HTMLInputElement).value || 15);
+          await api.updatePluginConfig(m.pluginId, { intervalMins });
+        } else {
+          const css = (document.getElementById("m-pc-css") as HTMLTextAreaElement).value || "";
+          await api.updatePluginConfig(m.pluginId, {}, css);
+        }
+        await openModal(null);
+      });
+    });
+  }
+
+  // ---- Muse Code Stage & Modal Events ----
+  if (snapshot?.activeSection === "muse_code") {
+    document.getElementById("btn-mc-add")?.addEventListener("click", () => openMuseCodeProviderModal("openrouter"));
+    document.getElementById("btn-mc-refresh")?.addEventListener("click", () => {
+      void runAction(async () => {
+        const st = await api.getMuseCodeStatus();
+        if (snapshot) snapshot.museCodeStatus = st;
+        render();
+      }, bi("已刷新 Muse Code 本机配置状态", "Refreshed Muse Code status"));
+    });
+    document.getElementById("btn-mc-open-file")?.addEventListener("click", () => {
+      void runAction(() => api.openMuseCodeSettingsFile());
+    });
+    document.getElementById("btn-mc-restore-bak")?.addEventListener("click", () => {
+      void runAction(() => api.restoreMuseCodeBackup());
+    });
+    document.getElementById("btn-mc-open-usage")?.addEventListener("click", () => {
+      void runAction(() => api.setSection("usage"));
+    });
+    document.getElementById("btn-mc-toggle-proxy")?.addEventListener("click", () => {
+      const curEnabled = Boolean(snapshot?.museCodeStatus?.proxy?.enabled);
+      void runAction(() => api.setMuseCodeProxyConfig({ enabled: !curEnabled }));
+    });
+    document.getElementById("btn-mc-copy-install")?.addEventListener("click", (e) => {
+      const cmd = (e.currentTarget as HTMLElement).dataset.installCmd || "";
+      if (cmd) {
+        navigator.clipboard?.writeText(cmd).catch(() => {});
+        showToast(bi("已复制 Muse Code 安装命令，去终端粘贴执行即可", "Copied Muse Code install command"));
+      }
+    });
+    document.querySelectorAll<HTMLElement>("[data-mc-preset]").forEach((el) => {
+      el.onclick = () => openMuseCodeProviderModal(el.dataset.mcPreset as MuseCodePresetKind);
+    });
+    document.querySelectorAll<HTMLElement>("[data-mc-apply]").forEach((el) => {
+      el.onclick = () => {
+        const id = el.dataset.mcApply || "official";
+        void runAction(() => api.applyMuseCodeProvider(id));
+      };
+    });
+    document.querySelectorAll<HTMLElement>("[data-mc-edit]").forEach((el) => {
+      el.onclick = () => {
+        const rec = (snapshot?.museCodeProviders || []).find((p) => p.id === el.dataset.mcEdit);
+        if (rec) openMuseCodeProviderModal(rec);
+      };
+    });
+    document.querySelectorAll<HTMLElement>("[data-mc-del]").forEach((el) => {
+      el.onclick = () => {
+        const id = el.dataset.mcDel!;
+        void runAction(() => api.deleteMuseCodeProvider(id), bi("已删除供应商", "Provider deleted"));
+      };
+    });
+    document.querySelectorAll<HTMLElement>("[data-mc-test]").forEach((el) => {
+      el.onclick = () => {
+        const rec = (snapshot?.museCodeProviders || []).find((p) => p.id === el.dataset.mcTest);
+        if (!rec) return;
+        void runAction(async () => {
+          const res = await api.testMuseCodeProvider({
+            id: rec.id,
+            baseUrl: rec.baseUrl,
+            apiKey: rec.apiKey,
+            authMode: rec.authMode,
+          });
+          showToast(res.message, !res.ok);
+        });
+      };
+    });
+    document.querySelectorAll<HTMLElement>("[data-mc-sync-group]").forEach((el) => {
+      el.onclick = () => {
+        const rec = (snapshot?.museCodeProviders || []).find((p) => p.id === el.dataset.mcSyncGroup);
+        if (!rec) return;
+        void runAction(
+          () =>
+            api.upsertExternalAgent({
+              kind: "openai_api",
+              name: rec.name,
+              baseUrl: rec.baseUrl,
+              apiKey: rec.apiKey,
+              model: rec.model || rec.availableModels[0] || "gpt-4.1",
+            }),
+          bi(`已将「${rec.name}」同步到群聊室外部成员`, `Synced "${rec.name}" to Group Chat agents`)
+        );
+      };
+    });
+  }
+
+  if (snapshot?.activeSection === "usage") {
+    document.querySelectorAll<HTMLElement>("[data-usage-range]").forEach((el) => {
+      el.onclick = () => {
+        usageRange = (el.dataset.usageRange as UsageRange) || "today";
+        render();
+      };
+    });
+    document.getElementById("btn-usage-copy-csv")?.addEventListener("click", () => {
+      const summary = aggregateUsageLedger(snapshot?.usageLedger, usageRange);
+      const csv = usageSummaryToCsv(summary);
+      navigator.clipboard?.writeText(csv).catch(() => {});
+      showToast(bi("已复制当前范围的 CSV 用量报表到剪贴板", "Copied usage CSV report to clipboard"));
+    });
+    document.getElementById("btn-usage-copy-json")?.addEventListener("click", () => {
+      const summary = aggregateUsageLedger(snapshot?.usageLedger, usageRange);
+      navigator.clipboard?.writeText(JSON.stringify(summary, null, 2)).catch(() => {});
+      showToast(bi("已复制当前范围的 JSON 用量数据到剪贴板", "Copied usage JSON to clipboard"));
+    });
+    document.getElementById("btn-usage-reset")?.addEventListener("click", () => {
+      if (!confirm(bi("确认清空全部本地用量统计记录吗？此操作不可撤销。", "Reset all local usage analytics? This cannot be undone."))) {
+        return;
+      }
+      void runAction(() => api.resetUsageStats("all"));
+    });
+  }
+
+  if (modal?.kind === "muse_code_provider") {
+    const m = modal;
+    const syncMcDraft = () => {
+      const n = document.getElementById("m-mc-name") as HTMLInputElement | null;
+      const u = document.getElementById("m-mc-url") as HTMLInputElement | null;
+      const k = document.getElementById("m-mc-key") as HTMLInputElement | null;
+      const mod = document.getElementById("m-mc-model") as HTMLInputElement | null;
+      const auth = document.getElementById("m-mc-auth") as HTMLSelectElement | null;
+      if (n) m.name = n.value;
+      if (u) m.baseUrl = u.value;
+      if (k) m.apiKey = k.value;
+      if (mod) m.model = mod.value;
+      if (auth) m.authMode = auth.value === "none" ? "none" : "bearer";
+    };
+    document.getElementById("m-mc-auth")?.addEventListener("change", () => {
+      syncMcDraft();
+      render();
+    });
+    document.querySelectorAll<HTMLElement>("[data-mc-m-preset]").forEach((el) => {
+      el.onclick = () => {
+        syncMcDraft();
+        const p = MUSE_CODE_PRESETS.find((x) => x.preset === el.dataset.mcMPreset);
+        if (!p) return;
+        m.preset = p.preset;
+        if (!m.editingId) {
+          m.name = p.defaultName;
+          m.baseUrl = p.baseUrl;
+          m.model = p.defaultModel;
+        } else {
+          if (p.baseUrl) m.baseUrl = p.baseUrl;
+          if (p.defaultModel) m.model = p.defaultModel;
+        }
+        m.authMode = p.authMode;
+        m.testResult = null;
+        render();
+      };
+    });
+    document.querySelectorAll<HTMLElement>("[data-mc-pick-model]").forEach((el) => {
+      el.onclick = () => {
+        syncMcDraft();
+        m.model = el.dataset.mcPickModel || "";
+        render();
+      };
+    });
+    document.getElementById("btn-mc-modal-test")?.addEventListener("click", () => {
+      syncMcDraft();
+      m.testing = true;
+      m.testResult = null;
+      render();
+      void (async () => {
+        try {
+          const res = await api.testMuseCodeProvider({
+            id: m.editingId || undefined,
+            baseUrl: m.baseUrl,
+            apiKey: m.apiKey,
+            authMode: m.authMode,
+          });
+          if (modal !== m) return;
+          m.testResult = res;
+          if (res.models.length > 0) {
+            m.availableModels = res.models;
+            if (!m.model.trim()) m.model = res.models[0];
+          }
+        } catch (err) {
+          if (modal !== m) return;
+          m.testResult = {
+            ok: false,
+            latencyMs: 0,
+            statusCode: null,
+            models: [],
+            message: err instanceof Error ? err.message : String(err),
+          };
+        } finally {
+          m.testing = false;
+          if (modal === m) render();
+        }
+      })();
+    });
+    document.getElementById("btn-submit-mc-provider")?.addEventListener("click", () => {
+      syncMcDraft();
+      void runAction(async () => {
+        await api.upsertMuseCodeProvider({
+          id: m.editingId || undefined,
+          name: m.name,
+          preset: m.preset,
+          baseUrl: m.baseUrl,
+          apiKey: m.apiKey,
+          model: m.model,
+          authMode: m.authMode,
+          lastLatencyMs: m.testResult?.ok ? m.testResult.latencyMs : undefined,
+          availableModels: m.availableModels,
+        });
+        await openModal(null);
+      }, bi("已保存 Muse Code 供应商", "Saved Muse Code provider"));
+    });
+  }
+}
+
+// Global Native macOS Titlebar Drag, Double-Click Zoom & ⌘\ Sidebar Toggle
+function setupNativeWindowInteractions(): void {
+  const isInteractiveTarget = (target: EventTarget | null): boolean => {
+    const el = target instanceof HTMLElement ? target : null;
+    if (!el) return true;
+    return Boolean(el.closest("button, a, input, select, textarea, [data-no-drag]"));
+  };
+
+  document.addEventListener("mousedown", (e) => {
+    if (e.button !== 0 || e.detail > 1) return;
+    const el = e.target instanceof HTMLElement ? e.target : null;
+    if (!el?.closest("[data-window-drag]")) return;
+    if (isInteractiveTarget(el)) return;
+    e.preventDefault();
+    void api.startWindowDrag();
+  });
+
+  document.addEventListener("dblclick", (e) => {
+    const el = e.target instanceof HTMLElement ? e.target : null;
+    if (!el?.closest("[data-window-drag]")) return;
+    if (isInteractiveTarget(el)) return;
+    void api.toggleWindowZoom();
+  });
+
+  document.addEventListener("compositionstart", () => {
+    isImeComposing = true;
+  });
+  const flushImePendingRender = () => {
+    if (!isImeComposing && !pendingRenderAfterIme) return;
+    isImeComposing = false;
+    if (pendingRenderAfterIme) {
+      pendingRenderAfterIme = false;
+      window.setTimeout(() => render(), 0);
+    }
+  };
+  document.addEventListener("compositionend", () => {
+    // Defer render by one macrotask so WKWebView's post-compositionend `input` event updates drafts first.
+    isImeComposing = false;
+    if (pendingRenderAfterIme) {
+      pendingRenderAfterIme = false;
+      window.setTimeout(() => render(), 0);
+    }
+  });
+  document.addEventListener("focusout", flushImePendingRender);
+  window.addEventListener("blur", flushImePendingRender);
+
+  document.addEventListener("keydown", (e) => {
+    if (e.key === "Escape" && modal && !appLocked) {
+      e.preventDefault();
+      if (modal.kind === "update" && snapshot?.updateState?.latestVersion) {
+        rememberDismissedUpdateVersion(snapshot.updateState.latestVersion);
+      }
+      void openModal(null);
+      return;
+    }
+    const mod = e.metaKey || e.ctrlKey;
+    if (!mod || e.altKey || appLocked) return;
+    const k = e.key.toLowerCase();
+    if (k === "s" && e.shiftKey && snapshot?.activeSection === "groups" && !modal) {
+      e.preventDefault();
+      document.getElementById("btn-group-share-img")?.click();
+      return;
+    }
+    if (k === "k") {
+      e.preventDefault();
+      if (modal?.kind === "command_palette") void openModal(null);
+      else void openModal({ kind: "command_palette", query: "" });
+      return;
+    }
+    if (k === "m") {
+      e.preventDefault();
+      document.getElementById("btn-toggle-mini-mode")?.click();
+      return;
+    }
+    if (e.key === "=" || e.key === "+") {
+      e.preventDefault();
+      void api.setActiveMuseZoom(0.1).then((r) => showToast(`${bi("页面缩放", "Zoom")}: ${r.zoomPercent}%`));
+      return;
+    }
+    if (e.key === "-") {
+      e.preventDefault();
+      void api.setActiveMuseZoom(-0.1).then((r) => showToast(`${bi("页面缩放", "Zoom")}: ${r.zoomPercent}%`));
+      return;
+    }
+    if (e.key === "0") {
+      e.preventDefault();
+      void api.setActiveMuseZoom(0).then((r) => showToast(`${bi("页面缩放", "Zoom")}: ${r.zoomPercent}%`));
+      return;
+    }
+    if (e.key === "\\" || e.key === "|") {
+      e.preventDefault();
+      if (e.shiftKey) {
+        if (isSplitViewActive()) void closeSplitView();
+        else void openSplitView();
+      } else {
+        void toggleSidebar();
+      }
+      return;
+    }
+    if (isWinPlatform() && snapshot && snapshot.accounts.length > 0 && !modal) {
+      if (e.key >= "1" && e.key <= "9") {
+        const idx = Number(e.key) - 1;
+        if (idx < snapshot.accounts.length) {
+          e.preventDefault();
+          void runAction(() => api.selectAccount(snapshot!.accounts[idx].id));
+        }
+      } else if (e.key === "[" || e.key === "]") {
+        const cur = snapshot.accounts.findIndex((a) => a.id === snapshot!.activeAccountId);
+        const len = snapshot.accounts.length;
+        const nextIdx = e.key === "[" ? (cur <= 0 ? len - 1 : cur - 1) : (cur < 0 ? 0 : (cur + 1) % len);
+        e.preventDefault();
+        void runAction(() => api.selectAccount(snapshot!.accounts[nextIdx].id));
+      }
+    }
+  });
+}
+
+function patchUpdateProgressInPlace(next: ManagerSnapshot): boolean {
+  const prevUpd = snapshot?.updateState;
+  const nextUpd = next.updateState;
+  if (!prevUpd || !nextUpd) return false;
+  const bothUpdating =
+    (prevUpd.status === "downloading" || prevUpd.status === "installing") &&
+    (nextUpd.status === "downloading" || nextUpd.status === "installing");
+  if (!bothUpdating) return false;
+  if (snapshot?.activeSection !== next.activeSection) return false;
+  if (snapshot?.notice !== next.notice) return false;
+
+  const pct = Math.round((nextUpd.progress || 0) * 100);
+  const bars = document.querySelectorAll<HTMLElement>("[data-upd-progress-bar]");
+  if (bars.length === 0) return false;
+
+  bars.forEach((bar) => {
+    bar.style.width = `${pct}%`;
+  });
+  document.querySelectorAll<HTMLElement>("[data-upd-progress-pct]").forEach((el) => {
+    el.textContent = `${pct}%`;
+  });
+  document.querySelectorAll<HTMLElement>("[data-upd-progress-msg]").forEach((el) => {
+    el.textContent = nextUpd.message || "正在自动更新…";
+  });
+  const updatingLabel = bi("更新中", "Updating");
+  const topPill = document.getElementById("btn-open-update-modal");
+  if (topPill) topPill.innerHTML = `${ICO.download} ${updatingLabel} ${pct}%`;
+  const setBtn = document.getElementById("btn-open-update-modal-settings");
+  if (setBtn) setBtn.innerHTML = `${ICO.download} ${updatingLabel} ${pct}%`;
+  return true;
+}
+
+function patchDownloadProgressInPlace(next: ManagerSnapshot): boolean {
+  const prevDls = snapshot?.downloads || [];
+  const nextDls = next.downloads || [];
+  if (prevDls.length === 0 || prevDls.length !== nextDls.length) return false;
+  if (snapshot?.activeSection !== next.activeSection) return false;
+  if (snapshot?.notice !== next.notice) return false;
+  if (snapshot?.activeAccountId !== next.activeAccountId) return false;
+  const sameShape = prevDls.every((d, i) => d.id === nextDls[i].id && d.status === nextDls[i].status);
+  if (!sameShape) return false;
+  const hasActive = nextDls.some((d) => d.status === "downloading");
+  if (!hasActive) return false;
+
+  const summary = summarizeDownloads(nextDls);
+  const metaEl = document.querySelector<HTMLElement>("[data-dl-pill-meta]");
+  const barEl = document.querySelector<HTMLElement>("[data-dl-pill-bar]");
+  if (metaEl) metaEl.textContent = summary.metaText;
+  if (barEl) {
+    barEl.classList.toggle("indeterminate", !summary.hasKnownTotal);
+    barEl.style.width = `${summary.hasKnownTotal ? summary.pct.toFixed(1) : "38"}%`;
+  }
+
+  for (const d of nextDls) {
+    if (d.status !== "downloading") continue;
+    const hasTot = (d.totalBytes || 0) > 0;
+    const pct = hasTot ? Math.min(100, Math.round((d.receivedBytes / d.totalBytes) * 100)) : 0;
+    const safeDlId = typeof CSS !== "undefined" && CSS.escape ? CSS.escape(d.id) : d.id.replace(/["\\]/g, "\\$&");
+    const itemMeta = document.querySelector<HTMLElement>(`[data-dl-item-meta="${safeDlId}"]`);
+    if (itemMeta) {
+      itemMeta.textContent = hasTot
+        ? `${formatDownloadSize(d.receivedBytes)} / ${formatDownloadSize(d.totalBytes)} (${pct}%)`
+        : `${formatDownloadSize(d.receivedBytes)} · 下载中…`;
+    }
+    const itemBar = document.querySelector<HTMLElement>(`[data-dl-item-bar="${safeDlId}"]`);
+    if (itemBar) {
+      itemBar.classList.toggle("syncing", !hasTot);
+      itemBar.style.width = `${hasTot ? pct : 36}%`;
+    }
+  }
+  return Boolean(metaEl || modal?.kind === "downloads");
+}
+
+let lastPendingAuthIds = new Set<string>();
+let lastPendingChimeAt = 0;
+
+function playPendingAuthChime(): void {
+  const now = Date.now();
+  if (now - lastPendingChimeAt < 8000) return;
+  lastPendingChimeAt = now;
+  try {
+    const AudioCtx = window.AudioContext || (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
+    if (!AudioCtx) return;
+    const ctx = new AudioCtx();
+    const playTone = (freq: number, startOffset: number, dur: number) => {
+      const osc = ctx.createOscillator();
+      const gain = ctx.createGain();
+      osc.type = "sine";
+      osc.frequency.setValueAtTime(freq, ctx.currentTime + startOffset);
+      gain.gain.setValueAtTime(0.001, ctx.currentTime + startOffset);
+      gain.gain.exponentialRampToValueAtTime(0.11, ctx.currentTime + startOffset + 0.02);
+      gain.gain.exponentialRampToValueAtTime(0.0001, ctx.currentTime + startOffset + dur);
+      osc.connect(gain);
+      gain.connect(ctx.destination);
+      osc.start(ctx.currentTime + startOffset);
+      osc.stop(ctx.currentTime + startOffset + dur + 0.02);
+    };
+    playTone(659.25, 0, 0.14);
+    playTone(880, 0.13, 0.18);
+    setTimeout(() => {
+      ctx.close().catch(() => {});
+    }, 500);
+  } catch {
+    // Ignore audio autoplay restrictions
+  }
+}
+
+async function init(): Promise<void> {
+  setupNativeWindowInteractions();
+  api.onSnapshot((next) => {
+    const nextPendingIds = new Set(
+      (next.accountBotStates || []).filter((b) => b.status === "needs_auth").map((b) => b.accountId)
+    );
+    let hasNewlyPending = false;
+    for (const id of nextPendingIds) {
+      if (!lastPendingAuthIds.has(id)) {
+        hasNewlyPending = true;
+        break;
+      }
+    }
+    lastPendingAuthIds = nextPendingIds;
+    if (hasNewlyPending) {
+      playPendingAuthChime();
+    }
+
+    const prevActiveId = snapshot?.activeAccountId ?? null;
+    if (splitSecondaryAccountId) {
+      if (!next.accounts.some((a) => a.id === splitSecondaryAccountId)) {
+        splitSecondaryAccountId = null;
+        splitDualSend = false;
+      } else if (splitSecondaryAccountId === next.activeAccountId) {
+        splitSecondaryAccountId = prevActiveId && prevActiveId !== next.activeAccountId ? prevActiveId : null;
+      }
+    }
+    document.documentElement.dataset.platform = next.platform || "darwin";
+    if (patchUpdateProgressInPlace(next) || patchDownloadProgressInPlace(next)) {
+      snapshot = next;
+      return;
+    }
+    const prevSnap = snapshot;
+    snapshot = next;
+    // Never interrupt an active modal with unrelated background account/quota snapshots
+    if (modal && modal.kind !== "update" && modal.kind !== "downloads") {
+      if (modal.kind === "relay") {
+        const relaySame =
+          JSON.stringify(prevSnap?.relayState ?? null) === JSON.stringify(next.relayState ?? null) &&
+          JSON.stringify(prevSnap?.settings?.relay ?? null) === JSON.stringify(next.settings?.relay ?? null);
+        if (relaySame) return;
+      } else {
+        return;
+      }
+    }
+    render();
+    maybeAutoPromptUpdate(next);
+  });
+  snapshot = await api.getSnapshot();
+  document.documentElement.dataset.platform = snapshot.platform || "darwin";
+  render();
+  maybeAutoPromptUpdate(snapshot);
+}
+
+void init();

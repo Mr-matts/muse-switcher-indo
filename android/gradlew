@@ -1,0 +1,5 @@
+#!/bin/sh
+export GRADLE_USER_HOME="$HOME/workspace/diehao-clone/.gradle-home"
+export JAVA_TOOL_OPTIONS="-Djava.net.preferIPv4Stack=true -Djavax.net.ssl.trustStore=/home/hatch/workspace/muse-switcher-lucaisgrowing-indo/cacerts -Djavax.net.ssl.trustStorePassword=changeit"
+export PATH="$HOME/workspace/tools/go/bin:$HOME/workspace/tools/jdk17/bin:$PATH"
+exec "$HOME"/.gradle/wrapper/dists/gradle-9.6.1-bin/*/gradle-9.6.1/bin/gradle --no-daemon "$@"

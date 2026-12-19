@@ -1,0 +1,56 @@
+# Muse Switcher Indo
+
+Fork Bahasa Indonesia dari [lucaisgrowing/muse-switcher](https://github.com/lucaisgrowing/muse-switcher)
+(lisensi MIT, kredit penuh untuk penulis aslinya). Aplikasi Android untuk
+mengelola banyak akun Muse dalam wadah WebView terpisah, pindah akun instan
+tanpa sesi tercampur.
+
+## Unduh
+
+Rilis terbaru ada di halaman Releases repo ini. Ada 3 clone yang bisa
+terinstall berdampingan di satu HP, sesi masing-masing terpisah:
+
+| Aset | Package | Nama di HP |
+| --- | --- | --- |
+| `MuseSwitcher-indo-...-clone1.apk` | `org.museswitcher.android` | Muse Switcher |
+| `MuseSwitcher-indo-...-clone2.apk` | `org.museswitcher.android2` | Muse Switcher 2 |
+| `MuseSwitcher-indo-...-clone3.apk` | `org.museswitcher.android3` | Muse Switcher 3 |
+
+Tiap clone mengecek pembaruan ke repo ini sendiri-sendiri, memberi
+notifikasi versi baru, dan tombol "Unduh & install versi baru" di
+Pengaturan mengunduh APK clone yang sesuai package-nya lalu membuka
+installer (install menimpa clone itu sendiri, sesi aman).
+
+## Perbaikan versi Indo (v1.9.1-indo.2)
+
+- Seluruh UI Bahasa Indonesia.
+- Foto avatar akun tampil di sidebar (diambil dari halaman Muse).
+- Data usage/kuota tampil di sidebar (dari data subscription halaman Muse).
+- Kolom ketik tidak lagi tertutup keyboard.
+- Menu **Repo** di sidebar paling bawah: daftar repo/skill terpasang,
+  tempel link repo, pilih agent tujuan, kirim perintah Install/Clone.
+- Menu **Grup** ala Diehao di atas menu Repo: buat grup dari akun yang ada,
+  satu pesan disiarkan ke semua anggota, balasan tiap agent masuk transkrip.
+- Cek update + notifikasi dari repo ini, per clone.
+
+## Build sendiri
+
+Butuh JDK 21, Android SDK, Gradle 8.9. Signing key tidak disertakan di repo;
+sediakan lewat environment variable `ANDROID_KEYSTORE_PATH`,
+`ANDROID_KEYSTORE_PASSWORD`, `ANDROID_KEY_ALIAS`, `ANDROID_KEY_PASSWORD`.
+
+```bash
+cd android
+gradle assembleRelease -x lintVitalAnalyzeRelease \
+  -PappVersionName=1.9.1-indo.2 -PappVersionCode=10912 \
+  -PappApplicationId=org.museswitcher.android \
+  -PappLabel="Muse Switcher"
+```
+
+Untuk clone 2/3 ganti `appApplicationId` jadi `org.museswitcher.android2` /
+`org.museswitcher.android3` dan `appLabel` jadi `Muse Switcher 2` /
+`Muse Switcher 3`.
+
+## Lisensi
+
+MIT, sama seperti upstream. Lihat file `LICENSE`.

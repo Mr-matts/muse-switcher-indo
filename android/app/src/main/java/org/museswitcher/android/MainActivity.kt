@@ -1,0 +1,856 @@
+package org.museswitcher.android
+
+import android.content.Intent
+import android.net.Uri
+import android.os.Bundle
+import android.webkit.ValueCallback
+import android.webkit.WebChromeClient
+import androidx.activity.ComponentActivity
+import androidx.activity.OnBackPressedCallback
+import androidx.activity.compose.setContent
+import androidx.activity.enableEdgeToEdge
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.DrawerValue
+import androidx.compose.material3.SnackbarHostState
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.material3.rememberDrawerState
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.setValue
+import androidx.lifecycle.lifecycleScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import org.museswitcher.android.data.AccountRecord
+import org.museswitcher.android.data.AccountStore
+import org.museswitcher.android.data.AppSettings
+import org.museswitcher.android.data.BackupAccountDto
+import org.museswitcher.android.data.BackupCrypto
+import org.museswitcher.android.data.BackupPayload
+import org.museswitcher.android.data.CookieParser
+import org.museswitcher.android.data.CookieSpec
+import org.museswitcher.android.data.DesktopBackupCollections
+import org.museswitcher.android.data.GroupMessage
+import org.museswitcher.android.data.GroupRecord
+import org.museswitcher.android.data.PersistedAppState
+import org.museswitcher.android.data.ReleaseUpdateInfo
+import org.museswitcher.android.data.WebDavConfig
+import org.museswitcher.android.data.WebDavSync
+import org.museswitcher.android.ui.AccountEditorSheet
+import org.museswitcher.android.ui.MainScreen
+import org.museswitcher.android.ui.PassphraseDialog
+import org.museswitcher.android.ui.SettingsScreen
+import org.museswitcher.android.ui.theme.MuseAtelierTheme
+import org.museswitcher.android.webview.ProfileWebViewPool
+import java.util.UUID
+
+class MainActivity : ComponentActivity() {
+    companion object {
+        private val AVATAR_PALETTE = listOf(
+            "#0064E0", "#0E9F6E", "#7C3AED", "#D97706", "#DC2626", "#0891B2", "#4F46E5",
+        )
+    }
+
+    private lateinit var store: AccountStore
+    private lateinit var webViewPool: ProfileWebViewPool
+
+    private var appState by mutableStateOf(PersistedAppState())
+    private var pageProgress by mutableIntStateOf(0)
+    private var toastMessage by mutableStateOf<String?>(null)
+    private var busyStatus by mutableStateOf<String?>(null)
+    private var updateInfo by mutableStateOf<ReleaseUpdateInfo?>(null)
+
+    private var showAccountEditor by mutableStateOf(false)
+    private var editingAccount by mutableStateOf<AccountRecord?>(null)
+    private var pendingDeleteAccount by mutableStateOf<AccountRecord?>(null)
+    private var showSettings by mutableStateOf(false)
+    private var pendingImportUri by mutableStateOf<Uri?>(null)
+    private var pendingExportUri by mutableStateOf<Uri?>(null)
+
+    private var pendingFileCallback: ValueCallback<Array<Uri>>? = null
+    private var groupSending by mutableStateOf(false)
+
+    private val webFileChooserLauncher = registerForActivityResult(
+        ActivityResultContracts.StartActivityForResult()
+    ) { res ->
+        val cb = pendingFileCallback
+        pendingFileCallback = null
+        if (cb == null) return@registerForActivityResult
+        val uris = WebChromeClient.FileChooserParams.parseResult(res.resultCode, res.data)
+        cb.onReceiveValue(uris)
+    }
+
+    private val importBackupLauncher = registerForActivityResult(
+        ActivityResultContracts.OpenDocument()
+    ) { uri ->
+        if (uri != null) pendingImportUri = uri
+    }
+
+    private val exportBackupLauncher = registerForActivityResult(
+        ActivityResultContracts.CreateDocument("application/octet-stream")
+    ) { uri ->
+        if (uri != null) pendingExportUri = uri
+    }
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        enableEdgeToEdge()
+
+        store = AccountStore(applicationContext)
+        appState = store.load()
+
+        webViewPool = ProfileWebViewPool(
+            context = this,
+            getLatestAccount = { id -> appState.accounts.firstOrNull { it.id == id } },
+            onFileChooserRequest = { callback, params ->
+                pendingFileCallback?.onReceiveValue(null)
+                pendingFileCallback = callback
+                try {
+                    webFileChooserLauncher.launch(params.createIntent())
+                } catch (_: Exception) {
+                    pendingFileCallback = null
+                    callback.onReceiveValue(null)
+                    showMessage("Tidak bisa membuka pemilih file sistem")
+                }
+            },
+            onStatusUpdate = { accId, authState, botState ->
+                mutateAccount(accId) { it.copy(authState = authState, botState = botState) }
+            },
+            onQuotaUpdate = { accId, quota ->
+                mutateAccount(accId) { it.copy(quota = quota) }
+            },
+            onAutoApproved = { _, label ->
+                showMessage("Disetujui otomatis: $label")
+            },
+            onIdentityUpdate = { accId, avatar, email ->
+                val current = appState.accounts.firstOrNull { it.id == accId }
+                if (current != null &&
+                    ((avatar != null && avatar != current.avatarUrl) ||
+                        (email != null && email != current.email))
+                ) {
+                    mutateAccount(accId) {
+                        it.copy(
+                            avatarUrl = avatar ?: it.avatarUrl,
+                            email = email ?: it.email,
+                        )
+                    }
+                }
+            },
+            onInstalledUpdate = { accId, items ->
+                val current = appState.accounts.firstOrNull { it.id == accId }
+                if (current != null && items.isNotEmpty() && items != current.installedItems) {
+                    mutateAccount(accId) { it.copy(installedItems = items) }
+                }
+            },
+            onPageProgress = { accId, progress ->
+                if (accId == appState.activeAccountId) {
+                    pageProgress = progress
+                }
+            },
+            onToast = { showMessage(it) },
+        )
+        webViewPool.updateSettings(appState.settings)
+        if (android.os.Build.VERSION.SDK_INT >= 33 &&
+            checkSelfPermission(android.Manifest.permission.POST_NOTIFICATIONS) !=
+            android.content.pm.PackageManager.PERMISSION_GRANTED
+        ) {
+            requestPermissions(arrayOf(android.Manifest.permission.POST_NOTIFICATIONS), 1901)
+        }
+        runCheckUpdate(manual = false)
+
+        // Restore active account immediately on launch
+        val initialAccount = appState.accounts.firstOrNull { it.id == appState.activeAccountId }
+            ?: appState.accounts.firstOrNull()
+        if (initialAccount != null) {
+            selectAccount(initialAccount)
+        }
+
+        onBackPressedDispatcher.addCallback(
+            this,
+            object : OnBackPressedCallback(true) {
+                override fun handleOnBackPressed() {
+                    if (showSettings) {
+                        showSettings = false
+                        return
+                    }
+                    if (webViewPool.goBackActive()) return
+                    isEnabled = false
+                    onBackPressedDispatcher.onBackPressed()
+                }
+            },
+        )
+
+        setContent {
+            MuseAtelierTheme(darkModePref = appState.settings.darkMode) {
+                val drawerState = rememberDrawerState(DrawerValue.Closed)
+                val snackbarHostState = remember { SnackbarHostState() }
+                val scope = rememberCoroutineScope()
+
+                LaunchedEffect(toastMessage) {
+                    val msg = toastMessage ?: return@LaunchedEffect
+                    toastMessage = null
+                    snackbarHostState.showSnackbar(msg)
+                }
+
+                if (showSettings) {
+                    SettingsScreen(
+                        snackbarHostState = snackbarHostState,
+                        settings = appState.settings,
+                        multiProfileSupported = webViewPool.isMultiProfileSupported,
+                        systemWebViewVersion = webViewPool.systemWebViewVersion,
+                        busyText = busyStatus,
+                        updateInfo = updateInfo,
+                        onBack = { showSettings = false },
+                        onUpdateSettings = { next ->
+                            updateSettings(next)
+                        },
+                        onTestWebDav = { dav -> runTestWebDav(dav) },
+                        onPullWebDav = { dav, pass -> runPullWebDav(dav, pass) },
+                        onPushWebDav = { dav, pass -> runPushWebDav(dav, pass) },
+                        onPickImportBackup = { importBackupLauncher.launch(arrayOf("*/*")) },
+                        onPickExportBackup = {
+                            exportBackupLauncher.launch("muse-switcher-android-${System.currentTimeMillis() / 1000}.musebackup")
+                        },
+                        onCheckUpdate = { runCheckUpdate() },
+                        onOpenUrl = { url -> openExternalTrustedUrl(url) },
+                    )
+                } else {
+                    MainScreen(
+                        drawerState = drawerState,
+                        snackbarHostState = snackbarHostState,
+                        accounts = appState.accounts,
+                        activeAccountId = appState.activeAccountId,
+                        pageProgress = pageProgress,
+                        multiProfileSupported = webViewPool.isMultiProfileSupported,
+                        systemWebViewVersion = webViewPool.systemWebViewVersion,
+                        webViewContainer = webViewPool.containerView(),
+                        onOpenDrawer = { scope.launch { drawerState.open() } },
+                        onSelectAccount = { acc ->
+                            selectAccount(acc)
+                            scope.launch { drawerState.close() }
+                        },
+                        onAddAccount = {
+                            editingAccount = null
+                            showAccountEditor = true
+                            scope.launch { drawerState.close() }
+                        },
+                        onEditAccount = { acc ->
+                            editingAccount = acc
+                            showAccountEditor = true
+                            scope.launch { drawerState.close() }
+                        },
+                        onTogglePin = { acc ->
+                            mutateAccount(acc.id) { it.copy(pinned = !it.pinned) }
+                        },
+                        onDeleteAccount = { acc ->
+                            pendingDeleteAccount = acc
+                        },
+                        onReload = { webViewPool.reloadActive() },
+                        onGoHome = { webViewPool.goHomeActive() },
+                        onOpenSettings = {
+                            showSettings = true
+                            scope.launch { drawerState.close() }
+                        },
+                        groups = appState.groups,
+                        groupSending = groupSending,
+                        onCreateGroup = { nama, anggota ->
+                            val grup = GroupRecord(
+                                id = UUID.randomUUID().toString(),
+                                name = nama,
+                                memberIds = anggota,
+                            )
+                            persist(appState.copy(groups = appState.groups + grup))
+                            showMessage("Grup $nama dibuat")
+                        },
+                        onDeleteGroup = { grup ->
+                            persist(appState.copy(groups = appState.groups.filter { it.id != grup.id }))
+                            showMessage("Grup ${grup.name} dihapus")
+                        },
+                        onSendGroupMessage = { grup, pesan -> sendGroupMessage(grup, pesan) },
+                        installedFromBackup = backupInstalledNames(),
+                        onSendRepoCommand = { acc, perintah ->
+                            selectAccount(acc)
+                            scope.launch { drawerState.close() }
+                            showMessage("Mengirim perintah ke ${acc.alias}…")
+                            webViewPool.sendChatText(acc.id, perintah) { hasil ->
+                                showMessage(
+                                    when (hasil) {
+                                        "terkirim" -> "Perintah terkirim ke ${acc.alias}"
+                                        "terisi" -> "Perintah terisi di kolom chat ${acc.alias}, tinggal tap kirim"
+                                        else -> "Kolom chat ${acc.alias} tidak ketemu, coba lagi sesudah halaman termuat"
+                                    }
+                                )
+                            }
+                        },
+                        onQuickImportBackup = {
+                            scope.launch { drawerState.close() }
+                            importBackupLauncher.launch(arrayOf("*/*"))
+                        },
+                    )
+                }
+
+                if (showAccountEditor) {
+                    AccountEditorSheet(
+                        editing = editingAccount,
+                        defaultAlias = "Akun Muse ${appState.accounts.size + 1}",
+                        onDismiss = { showAccountEditor = false },
+                        onSave = { alias, note, tz, cookieText ->
+                            if (saveAccount(editingAccount, alias, note, tz, cookieText)) {
+                                showAccountEditor = false
+                            }
+                        },
+                    )
+                }
+
+                val toDelete = pendingDeleteAccount
+                if (toDelete != null) {
+                    AlertDialog(
+                        onDismissRequest = { pendingDeleteAccount = null },
+                        title = { Text("Hapus wadah akun") },
+                        text = { Text("Hapus “${toDelete.alias}” beserta data login WebView-nya? Tindakan ini tidak bisa dibatalkan.") },
+                        confirmButton = {
+                            TextButton(onClick = {
+                                pendingDeleteAccount = null
+                                deleteAccount(toDelete)
+                            }) { Text("Ya, hapus") }
+                        },
+                        dismissButton = {
+                            TextButton(onClick = { pendingDeleteAccount = null }) { Text("Batal") }
+                        },
+                    )
+                }
+
+                val impUri = pendingImportUri
+                if (impUri != null) {
+                    PassphraseDialog(
+                        title = "Dekripsi dan impor .musebackup",
+                        subtitle = "Masukkan kata sandi yang dibuat saat ekspor cadangan. Semua akun dan sesi login akan ditulis otomatis ke wadah terpisah.",
+                        confirmLabel = "Dekripsi & impor",
+                        onDismiss = { pendingImportUri = null },
+                        onConfirm = { pass ->
+                            pendingImportUri = null
+                            importBackupFromUri(impUri, pass)
+                        },
+                    )
+                }
+
+                val expUri = pendingExportUri
+                if (expUri != null) {
+                    PassphraseDialog(
+                        title = "Ekspor terenkripsi .musebackup",
+                        subtitle = "Semua akun dan cookie dibungkus terenkripsi AES-256-GCM, bisa langsung diimpor ke versi desktop macOS / Windows.",
+                        confirmLabel = "Ekspor terenkripsi",
+                        onDismiss = { pendingExportUri = null },
+                        onConfirm = { pass ->
+                            pendingExportUri = null
+                            exportBackupToUri(expUri, pass)
+                        },
+                    )
+                }
+            }
+        }
+    }
+
+    override fun onDestroy() {
+        webViewPool.destroyAll()
+        super.onDestroy()
+    }
+
+    private fun persist(next: PersistedAppState) {
+        appState = next
+        store.save(next)
+    }
+
+    private fun showMessage(msg: String) {
+        toastMessage = msg
+    }
+
+    private fun updateSettings(next: AppSettings) {
+        persist(appState.copy(settings = next))
+        webViewPool.updateSettings(next)
+    }
+
+    private fun selectAccount(account: AccountRecord) {
+        if (appState.activeAccountId != account.id) {
+            persist(appState.copy(activeAccountId = account.id))
+        }
+        webViewPool.showAccount(account)
+    }
+
+    /** Nama skill/plugin dari koleksi backup desktop yang tersimpan. */
+    private fun backupInstalledNames(): List<String> {
+        val dc = appState.desktopCollections
+        fun names(elements: List<kotlinx.serialization.json.JsonElement>, jenis: String): List<String> =
+            elements.mapNotNull { el ->
+                val obj = el as? kotlinx.serialization.json.JsonObject ?: return@mapNotNull null
+                val nama = (obj["name"] as? kotlinx.serialization.json.JsonPrimitive)?.content
+                    ?: (obj["title"] as? kotlinx.serialization.json.JsonPrimitive)?.content
+                    ?: (obj["slug"] as? kotlinx.serialization.json.JsonPrimitive)?.content
+                    ?: return@mapNotNull null
+                val ket = (obj["description"] as? kotlinx.serialization.json.JsonPrimitive)?.content
+                    ?.trim()?.take(80).orEmpty()
+                if (ket.isNotEmpty()) "$jenis: $nama — $ket" else "$jenis: $nama"
+            }
+        return (names(dc.skills, "Skill") + names(dc.plugins, "Plugin")).distinct()
+    }
+
+    private fun appendGroupMessage(groupId: String, from: String, text: String) {
+        val updated = appState.groups.map { g ->
+            if (g.id == groupId) {
+                g.copy(messages = (g.messages + GroupMessage(from, text)).takeLast(200))
+            } else {
+                g
+            }
+        }
+        persist(appState.copy(groups = updated))
+    }
+
+    /**
+     * Siaran grup ala Diehao: pesan yang sama dikirim ke chat tiap anggota
+     * satu-satu (jeda wajar), balasan tiap agent dipanen masuk transkrip.
+     * Sesudah selesai kembali ke akun semula.
+     */
+    private fun sendGroupMessage(grup: GroupRecord, pesan: String) {
+        if (groupSending) return
+        val anggota = appState.accounts.filter { it.id in grup.memberIds }
+        if (anggota.isEmpty()) {
+            showMessage("Grup ${grup.name} tidak punya anggota yang masih ada")
+            return
+        }
+        groupSending = true
+        appendGroupMessage(grup.id, "Saya", pesan)
+        val akunSemula = appState.accounts.firstOrNull { it.id == appState.activeAccountId }
+        fun kirimBerikutnya(indeks: Int) {
+            if (indeks >= anggota.size) {
+                groupSending = false
+                if (akunSemula != null) selectAccount(akunSemula)
+                showMessage("Siaran grup ${grup.name} selesai")
+                return
+            }
+            val akun = anggota[indeks]
+            selectAccount(akun)
+            webViewPool.sendChatText(akun.id, pesan) { hasil ->
+                when (hasil) {
+                    "terkirim" -> webViewPool.harvestReply(akun.id, pesan) { balasan ->
+                        appendGroupMessage(grup.id, akun.alias, balasan)
+                        android.os.Handler(android.os.Looper.getMainLooper())
+                            .postDelayed({ kirimBerikutnya(indeks + 1) }, 2000)
+                    }
+                    "terisi" -> {
+                        appendGroupMessage(
+                            grup.id, akun.alias,
+                            "Pesan terisi di kolom chat tapi belum terkirim. Buka akun ini untuk mengirim sendiri.",
+                        )
+                        kirimBerikutnya(indeks + 1)
+                    }
+                    else -> {
+                        appendGroupMessage(
+                            grup.id, akun.alias,
+                            "Kolom chat tidak ketemu. Akun mungkin belum login atau halaman berubah.",
+                        )
+                        kirimBerikutnya(indeks + 1)
+                    }
+                }
+            }
+        }
+        kirimBerikutnya(0)
+    }
+
+    private fun mutateAccount(accountId: String, transform: (AccountRecord) -> AccountRecord) {
+        val updated = appState.accounts.map { if (it.id == accountId) transform(it) else it }
+        persist(appState.copy(accounts = updated))
+    }
+
+    private fun saveAccount(
+        existing: AccountRecord?,
+        alias: String,
+        note: String,
+        timezone: String?,
+        cookieText: String,
+    ): Boolean {
+        val parsedCookies = if (cookieText.isNotBlank()) {
+            try {
+                CookieParser.parseCookieInput(cookieText)
+            } catch (e: Exception) {
+                showMessage(e.message ?: "Format cookie tidak valid")
+                return false
+            }
+        } else {
+            emptyList()
+        }
+        val emailHint = CookieParser.extractEmailHint(parsedCookies)
+        val expiryMs = CookieParser.summarizeExpiryMs(parsedCookies)
+
+        val target: AccountRecord
+        if (existing == null) {
+            val id = UUID.randomUUID().toString()
+            val color = AVATAR_PALETTE[appState.accounts.size % AVATAR_PALETTE.size]
+            target = AccountRecord(
+                id = id,
+                alias = alias,
+                email = emailHint,
+                note = note,
+                timezone = timezone,
+                avatarColor = color,
+                cookieExpiryMs = expiryMs,
+            )
+            persist(
+                appState.copy(
+                    accounts = appState.accounts + target,
+                    activeAccountId = target.id,
+                )
+            )
+        } else {
+            target = existing.copy(
+                alias = alias,
+                note = note,
+                timezone = timezone,
+                email = emailHint ?: existing.email,
+                cookieExpiryMs = expiryMs ?: existing.cookieExpiryMs,
+            )
+            mutateAccount(existing.id) { target }
+        }
+
+        if (parsedCookies.isNotEmpty()) {
+            val count = webViewPool.importCookiesToProfile(target, parsedCookies)
+            showMessage("$count cookie ditulis ke “${target.alias}”")
+        }
+        selectAccount(target)
+        return true
+    }
+
+    private fun deleteAccount(account: AccountRecord) {
+        webViewPool.deleteAccountProfile(account)
+        val remaining = appState.accounts.filterNot { it.id == account.id }
+        val nextActive = if (appState.activeAccountId == account.id) {
+            remaining.firstOrNull()?.id
+        } else {
+            appState.activeAccountId
+        }
+        persist(appState.copy(accounts = remaining, activeAccountId = nextActive))
+        remaining.firstOrNull { it.id == nextActive }?.let { webViewPool.showAccount(it) }
+        showMessage("Akun “${account.alias}” dan wadahnya sudah dihapus")
+    }
+
+    private fun buildBackupPayload(): BackupPayload {
+        val cookiesMap = LinkedHashMap<String, List<CookieSpec>>()
+        for (acc in appState.accounts) {
+            val list = webViewPool.exportCookiesFromProfile(acc)
+            if (list.isNotEmpty()) cookiesMap[acc.id] = list
+        }
+        val dc = appState.desktopCollections
+        return BackupPayload(
+            version = 1,
+            exportedAtMs = System.currentTimeMillis(),
+            accounts = appState.accounts.map {
+                BackupAccountDto(
+                    id = it.id,
+                    alias = it.alias,
+                    email = it.email,
+                    note = it.note,
+                    tags = it.tags,
+                    pinned = it.pinned,
+                    timezone = it.timezone,
+                    proxyUrl = it.proxyUrl,
+                    createdAtMs = it.createdAtMs,
+                    authState = if (it.authState == "ok") "authenticated" else it.authState,
+                )
+            },
+            accountCookies = cookiesMap,
+            groupChats = dc.groupChats,
+            externalAgents = dc.externalAgents,
+            museCodeProviders = dc.museCodeProviders,
+            skills = dc.skills,
+            plugins = dc.plugins,
+            siteAdapterOverrides = dc.siteAdapterOverrides,
+        )
+    }
+
+    private fun mergeImportedPayload(payload: BackupPayload): String {
+        val byId = appState.accounts.associateBy { it.id }.toMutableMap()
+        var added = 0
+        var updated = 0
+        var cookieAccounts = 0
+
+        for (dto in payload.accounts) {
+            val normAuth = when (dto.authState) {
+                "ok", "authenticated" -> "authenticated"
+                "logged_out" -> "logged_out"
+                else -> "unknown"
+            }
+            val existing = byId[dto.id]
+            val merged = if (existing == null) {
+                added += 1
+                AccountRecord(
+                    id = dto.id,
+                    alias = dto.alias,
+                    email = dto.email,
+                    note = dto.note,
+                    tags = dto.tags,
+                    pinned = dto.pinned,
+                    timezone = dto.timezone,
+                    proxyUrl = dto.proxyUrl,
+                    avatarColor = AVATAR_PALETTE[(byId.size) % AVATAR_PALETTE.size],
+                    createdAtMs = dto.createdAtMs,
+                    authState = normAuth,
+                )
+            } else {
+                updated += 1
+                existing.copy(
+                    alias = dto.alias,
+                    email = dto.email ?: existing.email,
+                    note = dto.note.ifBlank { existing.note },
+                    tags = dto.tags.ifEmpty { existing.tags },
+                    pinned = dto.pinned,
+                    timezone = dto.timezone ?: existing.timezone,
+                    proxyUrl = dto.proxyUrl ?: existing.proxyUrl,
+                    authState = if (normAuth != "unknown") normAuth else existing.authState,
+                )
+            }
+            byId[merged.id] = merged
+
+            val cookies = payload.accountCookies[dto.id].orEmpty()
+            if (cookies.isNotEmpty()) {
+                val n = webViewPool.importCookiesToProfile(merged, cookies)
+                if (n > 0) cookieAccounts += 1
+            }
+        }
+
+        val prevDc = appState.desktopCollections
+        val nextDc = DesktopBackupCollections(
+            groupChats = payload.groupChats.ifEmpty { prevDc.groupChats },
+            externalAgents = payload.externalAgents.ifEmpty { prevDc.externalAgents },
+            museCodeProviders = payload.museCodeProviders.ifEmpty { prevDc.museCodeProviders },
+            skills = payload.skills.ifEmpty { prevDc.skills },
+            plugins = payload.plugins.ifEmpty { prevDc.plugins },
+            siteAdapterOverrides = payload.siteAdapterOverrides.ifEmpty { prevDc.siteAdapterOverrides },
+        )
+
+        val finalList = byId.values.toList()
+        val nextActiveId = appState.activeAccountId?.takeIf { id -> finalList.any { it.id == id } }
+            ?: finalList.firstOrNull()?.id
+        persist(
+            appState.copy(
+                accounts = finalList,
+                activeAccountId = nextActiveId,
+                desktopCollections = nextDc,
+            )
+        )
+        finalList.firstOrNull { it.id == nextActiveId }?.let { webViewPool.showAccount(it) }
+        return "Impor selesai: $added akun baru, $updated diperbarui, $cookieAccounts sesi login dipulihkan"
+    }
+
+    private fun importBackupFromUri(uri: Uri, passphrase: String) {
+        lifecycleScope.launch {
+            busyStatus = "Mendekripsi cadangan…"
+            try {
+                val raw = withContext(Dispatchers.IO) {
+                    contentResolver.openInputStream(uri)?.use { WebDavSync.readBoundedBytes(it) }
+                        ?: throw IllegalStateException("Tidak bisa membaca file yang dipilih")
+                }
+                val payload = withContext(Dispatchers.Default) {
+                    BackupCrypto.decryptEnvelopeBytes(raw, passphrase)
+                }
+                val summary = mergeImportedPayload(payload)
+                showMessage(summary)
+            } catch (e: Exception) {
+                showMessage(e.message ?: "Impor gagal")
+            } finally {
+                busyStatus = null
+            }
+        }
+    }
+
+    private fun exportBackupToUri(uri: Uri, passphrase: String) {
+        lifecycleScope.launch {
+            busyStatus = "Mengekspor terenkripsi…"
+            try {
+                val payload = buildBackupPayload()
+                val json = withContext(Dispatchers.Default) {
+                    BackupCrypto.encryptToJson(payload, passphrase)
+                }
+                withContext(Dispatchers.IO) {
+                    contentResolver.openOutputStream(uri)?.use { out ->
+                        out.write(json.toByteArray(Charsets.UTF_8))
+                    } ?: throw IllegalStateException("Tidak bisa menulis file tujuan")
+                }
+                showMessage("${payload.accounts.size} akun diekspor terenkripsi")
+            } catch (e: Exception) {
+                showMessage(e.message ?: "Ekspor gagal")
+            } finally {
+                busyStatus = null
+            }
+        }
+    }
+
+    private fun runTestWebDav(cfg: WebDavConfig) {
+        lifecycleScope.launch {
+            busyStatus = "Menguji koneksi WebDAV…"
+            try {
+                showMessage(WebDavSync.testConnection(cfg))
+            } catch (e: Exception) {
+                showMessage(e.message ?: "Koneksi gagal")
+            } finally {
+                busyStatus = null
+            }
+        }
+    }
+
+    private fun runPullWebDav(cfg: WebDavConfig, passphrase: String) {
+        lifecycleScope.launch {
+            busyStatus = "Mengambil dari WebDAV dan mendekripsi…"
+            try {
+                val bytes = WebDavSync.pullBackupBytes(cfg)
+                val payload = withContext(Dispatchers.Default) {
+                    BackupCrypto.decryptEnvelopeBytes(bytes, passphrase)
+                }
+                showMessage(mergeImportedPayload(payload))
+            } catch (e: Exception) {
+                showMessage(e.message ?: "Pengambilan gagal")
+            } finally {
+                busyStatus = null
+            }
+        }
+    }
+
+    private fun runPushWebDav(cfg: WebDavConfig, passphrase: String) {
+        lifecycleScope.launch {
+            busyStatus = "Mengunggah terenkripsi ke WebDAV…"
+            try {
+                val payload = buildBackupPayload()
+                val json = withContext(Dispatchers.Default) {
+                    BackupCrypto.encryptToJson(payload, passphrase)
+                }
+                showMessage(WebDavSync.pushBackup(cfg, json))
+            } catch (e: Exception) {
+                showMessage(e.message ?: "Unggahan gagal")
+            } finally {
+                busyStatus = null
+            }
+        }
+    }
+
+    private fun runCheckUpdate(manual: Boolean = true) {
+        lifecycleScope.launch {
+            if (manual) busyStatus = "Memeriksa versi terbaru di GitHub…"
+            try {
+                val info = WebDavSync.fetchLatestRelease(BuildConfig.VERSION_NAME, packageName)
+                updateInfo = info
+                if (info.hasUpdate) notifyUpdate(info)
+                else if (manual) showMessage("Sudah versi terbaru (${info.tagName})")
+            } catch (e: Exception) {
+                if (manual) showMessage(e.message ?: "Pemeriksaan pembaruan gagal")
+            } finally {
+                if (manual) busyStatus = null
+            }
+        }
+    }
+
+    private fun notifyUpdate(info: ReleaseUpdateInfo) {
+        try {
+            val nm = getSystemService(android.app.NotificationManager::class.java) ?: return
+            val channel = android.app.NotificationChannel(
+                "update",
+                "Pembaruan aplikasi",
+                android.app.NotificationManager.IMPORTANCE_DEFAULT,
+            )
+            nm.createNotificationChannel(channel)
+            val intent = Intent(this, MainActivity::class.java)
+                .addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP)
+            val pending = android.app.PendingIntent.getActivity(
+                this, 1901, intent,
+                android.app.PendingIntent.FLAG_UPDATE_CURRENT or
+                    android.app.PendingIntent.FLAG_IMMUTABLE,
+            )
+            val label = applicationInfo.loadLabel(packageManager).toString()
+            val notif = android.app.Notification.Builder(this, "update")
+                .setSmallIcon(android.R.drawable.stat_sys_download_done)
+                .setContentTitle("$label: versi baru ${info.tagName}")
+                .setContentText("Buka Pengaturan untuk unduh & install pembaruan.")
+                .setContentIntent(pending)
+                .setAutoCancel(true)
+                .build()
+            nm.notify(1901, notif)
+        } catch (_: Exception) {
+        }
+    }
+
+    /** Unduh APK clone ini dari rilis repo kita, lalu buka installer-nya. */
+    private fun downloadAndInstall(url: String) {
+        try {
+            val dm = getSystemService(android.app.DownloadManager::class.java) ?: return
+            val tujuan = java.io.File(
+                getExternalFilesDir(android.os.Environment.DIRECTORY_DOWNLOADS),
+                "muse-switcher-indo-update.apk",
+            )
+            if (tujuan.exists()) tujuan.delete()
+            val req = android.app.DownloadManager.Request(Uri.parse(url))
+                .setTitle("Pembaruan Muse Switcher")
+                .setMimeType("application/vnd.android.package-archive")
+                .setDestinationUri(Uri.fromFile(tujuan))
+                .setNotificationVisibility(
+                    android.app.DownloadManager.Request.VISIBILITY_VISIBLE_NOTIFY_COMPLETED
+                )
+            val downloadId = dm.enqueue(req)
+            showMessage("Mengunduh pembaruan…")
+            val receiver = object : android.content.BroadcastReceiver() {
+                override fun onReceive(context: android.content.Context, intent: Intent) {
+                    val id = intent.getLongExtra(android.app.DownloadManager.EXTRA_DOWNLOAD_ID, -1L)
+                    if (id != downloadId) return
+                    try {
+                        unregisterReceiver(this)
+                    } catch (_: Exception) {
+                    }
+                    if (!tujuan.exists() || tujuan.length() == 0L) {
+                        showMessage("Unduhan pembaruan gagal")
+                        return
+                    }
+                    val apkUri = androidx.core.content.FileProvider.getUriForFile(
+                        this@MainActivity,
+                        "$packageName.fileprovider",
+                        tujuan,
+                    )
+                    val install = Intent(Intent.ACTION_VIEW).apply {
+                        setDataAndType(apkUri, "application/vnd.android.package-archive")
+                        addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                    }
+                    startActivity(install)
+                }
+            }
+            if (android.os.Build.VERSION.SDK_INT >= 33) {
+                registerReceiver(
+                    receiver,
+                    android.content.IntentFilter(android.app.DownloadManager.ACTION_DOWNLOAD_COMPLETE),
+                    android.content.Context.RECEIVER_EXPORTED,
+                )
+            } else {
+                @Suppress("UnspecifiedRegisterReceiverFlag")
+                registerReceiver(
+                    receiver,
+                    android.content.IntentFilter(android.app.DownloadManager.ACTION_DOWNLOAD_COMPLETE),
+                )
+            }
+        } catch (e: Exception) {
+            showMessage("Unduhan pembaruan gagal: ${e.message}")
+        }
+    }
+
+    private fun openExternalTrustedUrl(url: String) {
+        if (url.endsWith(".apk", ignoreCase = true) && WebDavSync.isTrustedUrl(url)) {
+            downloadAndInstall(url)
+            return
+        }
+        if (!WebDavSync.isTrustedUrl(url)) {
+            showMessage("Tautan pembaruan tidak tepercaya diblokir")
+            return
+        }
+        startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url)))
+    }
+}
