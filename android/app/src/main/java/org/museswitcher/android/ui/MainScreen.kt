@@ -100,6 +100,14 @@ fun MainScreen(
     onCreateGroup: (String, List<String>) -> Unit = { _, _ -> },
     onDeleteGroup: (GroupRecord) -> Unit = {},
     onSendGroupMessage: (GroupRecord, String) -> Unit = { _, _ -> },
+    onSaveProxy: (AccountRecord, String?, Boolean) -> Unit = { _, _, _ -> },
+    onTestProxy: (AccountRecord, org.museswitcher.android.data.ProxySpec, (String) -> Unit) -> Unit =
+        { _, _, cb -> cb("Tes proxy tidak tersedia.") },
+    onImportWireGuardText: (AccountRecord, String) -> String =
+        { _, _ -> "Impor WireGuard tidak tersedia." },
+    onPickWireGuardFile: (AccountRecord) -> Unit = {},
+    onDeleteWireGuard: (AccountRecord) -> Unit = {},
+    onOpenWireGuardApp: () -> Unit = {},
 ) {
     val sortedAccounts = accounts.sortedWith(
         compareByDescending<AccountRecord> { it.pinned }.thenBy { it.createdAtMs }
@@ -107,6 +115,7 @@ fun MainScreen(
     val activeAccount = sortedAccounts.firstOrNull { it.id == activeAccountId }
     var showRepoMenu = androidx.compose.runtime.remember { androidx.compose.runtime.mutableStateOf(false) }
     var showGrupMenu = androidx.compose.runtime.remember { androidx.compose.runtime.mutableStateOf(false) }
+    var showProxyVpnMenu = androidx.compose.runtime.remember { androidx.compose.runtime.mutableStateOf(false) }
 
     ModalNavigationDrawer(
         drawerState = drawerState,
@@ -187,6 +196,13 @@ fun MainScreen(
                     HorizontalDivider()
                     Spacer(Modifier.height(8.dp))
                     OutlinedButton(
+                        onClick = { showProxyVpnMenu.value = true },
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Text("Proxy/VPN")
+                    }
+                    Spacer(Modifier.height(8.dp))
+                    OutlinedButton(
                         onClick = { showGrupMenu.value = true },
                         modifier = Modifier.fillMaxWidth(),
                     ) {
@@ -198,6 +214,19 @@ fun MainScreen(
                         modifier = Modifier.fillMaxWidth(),
                     ) {
                         Text("Repo")
+                    }
+                    if (showProxyVpnMenu.value) {
+                        ProxyVpnMenuDialog(
+                            accounts = sortedAccounts,
+                            activeAccountId = activeAccountId,
+                            onDismiss = { showProxyVpnMenu.value = false },
+                            onSaveProxy = onSaveProxy,
+                            onTestProxy = onTestProxy,
+                            onImportWireGuardText = onImportWireGuardText,
+                            onPickWireGuardFile = onPickWireGuardFile,
+                            onDeleteWireGuard = onDeleteWireGuard,
+                            onOpenWireGuardApp = onOpenWireGuardApp,
+                        )
                     }
                     if (showGrupMenu.value) {
                         GrupMenuDialog(
@@ -656,6 +685,9 @@ private fun buildAccountSubtitle(acc: AccountRecord): String {
         parts.add("Sedang membalas…")
     }
     acc.quota?.remainingPercent?.let { parts.add("Sisa $it%") }
+    if (acc.proxyEnabled && !acc.proxyUrl.isNullOrBlank()) {
+        parts.add("Proxy nyala")
+    }
     if (parts.isEmpty() && !acc.email.isNullOrBlank()) {
         parts.add(acc.email)
     }

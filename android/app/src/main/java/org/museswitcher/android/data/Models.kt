@@ -32,6 +32,19 @@ data class AccountRecord(
     val pinned: Boolean = false,
     val timezone: String? = null,
     val proxyUrl: String? = null,
+    /** Proxy per akun nyala/mati; diterapkan saat akun ini aktif. */
+    val proxyEnabled: Boolean = false,
+    /** Status proxy terakhir (diterapkan/tes/gagal + sebab). */
+    val proxyStatus: String? = null,
+    val proxyStatusAtMs: Long = 0,
+    /** Ringkasan profil WireGuard terimpor (tanpa private key). */
+    val wireGuardName: String? = null,
+    val wireGuardEndpoint: String? = null,
+    val wireGuardAddress: String? = null,
+    val wireGuardAllowedIps: String? = null,
+    val wireGuardDns: String? = null,
+    /** Isi .conf lengkap, terenkripsi Android KeyStore. Tidak diekspor backup. */
+    val wireGuardConfEncrypted: String? = null,
     val avatarColor: String = "#0064E0",
     /** Foto avatar akun (data URL JPEG kecil) dari halaman Muse; null = inisial. */
     val avatarUrl: String? = null,

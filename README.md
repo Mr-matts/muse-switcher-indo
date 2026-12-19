@@ -21,7 +21,7 @@ notifikasi versi baru, dan tombol "Unduh & install versi baru" di
 Pengaturan mengunduh APK clone yang sesuai package-nya lalu membuka
 installer (install menimpa clone itu sendiri, sesi aman).
 
-## Perbaikan versi Indo (v1.9.1-indo.2)
+## Perbaikan versi Indo (v1.9.1-indo.2 s.d. indo.4)
 
 - Seluruh UI Bahasa Indonesia.
 - Foto avatar akun tampil di sidebar (diambil dari halaman Muse).
@@ -32,6 +32,12 @@ installer (install menimpa clone itu sendiri, sesi aman).
 - Menu **Grup** ala Diehao di atas menu Repo: buat grup dari akun yang ada,
   satu pesan disiarkan ke semua anggota, balasan tiap agent masuk transkrip.
 - Cek update + notifikasi dari repo ini, per clone.
+- Foto profil diperbaiki lagi (indo.3): avatar Muse elemen video
+  animasi, status ambil profil + tombol Ambil ulang profil.
+- Menu **Proxy/VPN** (indo.4): proxy HTTP/SOCKS5 per akun yang
+  benar-benar dipakai WebView saat akun itu aktif + tombol Tes proxy,
+  dan impor profil WireGuard .conf (parse + simpan terenkripsi;
+  VPN sistem belum diaktifkan dari aplikasi ini, status jujur di UI).
 
 ## Build sendiri
 
@@ -42,7 +48,7 @@ sediakan lewat environment variable `ANDROID_KEYSTORE_PATH`,
 ```bash
 cd android
 gradle assembleRelease -x lintVitalAnalyzeRelease \
-  -PappVersionName=1.9.1-indo.2 -PappVersionCode=10912 \
+  -PappVersionName=1.9.1-indo.4 -PappVersionCode=10914 \
   -PappApplicationId=org.museswitcher.android \
   -PappLabel="Muse Switcher"
 ```

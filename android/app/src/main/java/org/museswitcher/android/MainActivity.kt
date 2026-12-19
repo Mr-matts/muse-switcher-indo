@@ -39,7 +39,11 @@ import org.museswitcher.android.data.DesktopBackupCollections
 import org.museswitcher.android.data.GroupMessage
 import org.museswitcher.android.data.GroupRecord
 import org.museswitcher.android.data.PersistedAppState
+import org.museswitcher.android.data.ProxySpec
+import org.museswitcher.android.data.ProxyTester
 import org.museswitcher.android.data.ReleaseUpdateInfo
+import org.museswitcher.android.data.WireGuardParser
+import org.museswitcher.android.data.WireGuardVault
 import org.museswitcher.android.data.WebDavConfig
 import org.museswitcher.android.data.WebDavSync
 import org.museswitcher.android.ui.AccountEditorSheet
@@ -96,6 +100,17 @@ class MainActivity : ComponentActivity() {
         ActivityResultContracts.CreateDocument("application/octet-stream")
     ) { uri ->
         if (uri != null) pendingExportUri = uri
+    }
+
+    private var pendingWireGuardAccountId: String? = null
+    private val importWireGuardLauncher = registerForActivityResult(
+        ActivityResultContracts.OpenDocument()
+    ) { uri ->
+        val accountId = pendingWireGuardAccountId
+        pendingWireGuardAccountId = null
+        if (uri != null && accountId != null) {
+            importWireGuardFromUri(accountId, uri)
+        }
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -157,6 +172,17 @@ class MainActivity : ComponentActivity() {
                 ) {
                     mutateAccount(accId) {
                         it.copy(avatarStatus = teks, avatarStatusAtMs = sekarang)
+                    }
+                }
+            },
+            onProxyStatus = { accId, status ->
+                val current = appState.accounts.firstOrNull { it.id == accId }
+                if (current != null && status != current.proxyStatus) {
+                    mutateAccount(accId) {
+                        it.copy(
+                            proxyStatus = status,
+                            proxyStatusAtMs = System.currentTimeMillis(),
+                        )
                     }
                 }
             },
@@ -326,6 +352,28 @@ class MainActivity : ComponentActivity() {
                             scope.launch { drawerState.close() }
                             importBackupLauncher.launch(arrayOf("*/*"))
                         },
+                        onSaveProxy = { acc, url, nyala -> saveProxy(acc, url, nyala) },
+                        onTestProxy = { acc, spec, cb -> testProxy(acc, spec, cb) },
+                        onImportWireGuardText = { acc, teks ->
+                            saveWireGuardProfile(acc, teks, "")
+                        },
+                        onPickWireGuardFile = { acc ->
+                            pendingWireGuardAccountId = acc.id
+                            importWireGuardLauncher.launch(arrayOf("*/*"))
+                        },
+                        onDeleteWireGuard = { acc ->
+                            mutateAccount(acc.id) {
+                                it.copy(
+                                    wireGuardName = null,
+                                    wireGuardEndpoint = null,
+                                    wireGuardAddress = null,
+                                    wireGuardAllowedIps = null,
+                                    wireGuardDns = null,
+                                    wireGuardConfEncrypted = null,
+                                )
+                            }
+                        },
+                        onOpenWireGuardApp = { openWireGuardApp() },
                     )
                 }
 
@@ -570,6 +618,128 @@ class MainActivity : ComponentActivity() {
         persist(appState.copy(accounts = remaining, activeAccountId = nextActive))
         remaining.firstOrNull { it.id == nextActive }?.let { webViewPool.showAccount(it) }
         showMessage("Akun “${account.alias}” dan wadahnya sudah dihapus")
+    }
+
+    /** Simpan proxy per akun; bila akun itu aktif, terapkan + muat ulang. */
+    private fun saveProxy(account: AccountRecord, url: String?, nyala: Boolean) {
+        mutateAccount(account.id) {
+            it.copy(
+                proxyUrl = url,
+                proxyEnabled = nyala && url != null,
+                proxyStatus = when {
+                    url == null -> "Proxy dihapus."
+                    nyala -> "Proxy disimpan, menerapkan…"
+                    else -> "Proxy tersimpan, sedang mati."
+                },
+                proxyStatusAtMs = System.currentTimeMillis(),
+            )
+        }
+        val fresh = appState.accounts.firstOrNull { it.id == account.id } ?: return
+        if (appState.activeAccountId == account.id) {
+            webViewPool.refreshProxyAndReload(fresh)
+        }
+    }
+
+    /** Tes satu proxy yang dimasukkan pengguna, dari HP ini. */
+    private fun testProxy(
+        account: AccountRecord,
+        spec: ProxySpec,
+        onResult: (String) -> Unit,
+    ) {
+        lifecycleScope.launch {
+            val hasil = withContext(Dispatchers.IO) { ProxyTester.test(spec) }
+            mutateAccount(account.id) {
+                it.copy(
+                    proxyStatus = hasil,
+                    proxyStatusAtMs = System.currentTimeMillis(),
+                )
+            }
+            onResult(hasil)
+        }
+    }
+
+    /**
+     * Parse + simpan profil WireGuard untuk akun. Isi .conf lengkap
+     * disimpan terenkripsi KeyStore; ringkasan tanpa private key yang
+     * ditampilkan. VPN sistem tidak diaktifkan dari sini.
+     */
+    private fun saveWireGuardProfile(
+        account: AccountRecord,
+        confText: String,
+        nameHint: String,
+    ): String {
+        val profil = try {
+            WireGuardParser.parse(confText, nameHint)
+        } catch (e: IllegalArgumentException) {
+            return e.message ?: "Config WireGuard tidak valid."
+        }
+        val terenkripsi = WireGuardVault.encrypt(confText)
+            ?: return "Gagal mengenkripsi config di KeyStore HP ini, profil tidak disimpan."
+        mutateAccount(account.id) {
+            it.copy(
+                wireGuardName = profil.name,
+                wireGuardEndpoint = profil.endpoint,
+                wireGuardAddress = profil.address.ifBlank { null },
+                wireGuardAllowedIps = profil.allowedIps.ifBlank { null },
+                wireGuardDns = profil.dns.ifBlank { null },
+                wireGuardConfEncrypted = terenkripsi,
+            )
+        }
+        return "Profil WireGuard ${profil.name} tersimpan untuk ${account.alias} " +
+            "(endpoint ${profil.endpoint}). VPN sistem belum aktif dari aplikasi ini; " +
+            "aktifkan tunnel-nya di aplikasi WireGuard resmi."
+    }
+
+    private fun importWireGuardFromUri(accountId: String, uri: Uri) {
+        val account = appState.accounts.firstOrNull { it.id == accountId } ?: return
+        lifecycleScope.launch {
+            try {
+                val teks = withContext(Dispatchers.IO) {
+                    val bytes = contentResolver.openInputStream(uri)?.use {
+                        WebDavSync.readBoundedBytes(it)
+                    } ?: throw IllegalStateException("Tidak bisa membaca file yang dipilih")
+                    if (bytes.size > 64 * 1024) {
+                        throw IllegalStateException("File terlalu besar untuk config WireGuard")
+                    }
+                    String(bytes, Charsets.UTF_8)
+                }
+                var nama = ""
+                contentResolver.query(uri, null, null, null, null)?.use { cursor ->
+                    val idx = cursor.getColumnIndex(android.provider.OpenableColumns.DISPLAY_NAME)
+                    if (idx >= 0 && cursor.moveToFirst()) nama = cursor.getString(idx) ?: ""
+                }
+                showMessage(saveWireGuardProfile(account, teks, nama))
+            } catch (e: Exception) {
+                showMessage(e.message ?: "Impor WireGuard gagal")
+            }
+        }
+    }
+
+    /** Buka aplikasi WireGuard resmi bila terpasang, selain itu Play Store. */
+    private fun openWireGuardApp() {
+        val launch = packageManager.getLaunchIntentForPackage("com.wireguard.android")
+        if (launch != null) {
+            startActivity(launch.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+            return
+        }
+        showMessage("Aplikasi WireGuard resmi belum terpasang, membuka Play Store…")
+        try {
+            startActivity(
+                Intent(
+                    Intent.ACTION_VIEW,
+                    Uri.parse("market://details?id=com.wireguard.android"),
+                ).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            )
+        } catch (_: Exception) {
+            startActivity(
+                Intent(
+                    Intent.ACTION_VIEW,
+                    Uri.parse(
+                        "https://play.google.com/store/apps/details?id=com.wireguard.android"
+                    ),
+                ).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            )
+        }
     }
 
     private fun buildBackupPayload(): BackupPayload {

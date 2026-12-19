@@ -23,9 +23,12 @@ import android.webkit.WebViewClient
 import android.widget.FrameLayout
 import androidx.webkit.Profile
 import androidx.webkit.ProfileStore
+import androidx.webkit.ProxyConfig
+import androidx.webkit.ProxyController
 import androidx.webkit.WebViewCompat
 import androidx.webkit.WebViewFeature
 import org.museswitcher.android.data.AccountRecord
+import org.museswitcher.android.data.ProxySpec
 import org.museswitcher.android.data.AppSettings
 import org.museswitcher.android.data.CookieParser
 import org.museswitcher.android.data.CookieSpec
@@ -50,6 +53,7 @@ class ProfileWebViewPool(
     private val onIdentityUpdate: (accountId: String, avatarDataUrl: String?, email: String?) -> Unit = { _, _, _ -> },
     private val onInstalledUpdate: (accountId: String, items: List<String>) -> Unit = { _, _ -> },
     private val onIdentityStatus: (accountId: String, state: String, reason: String) -> Unit = { _, _, _ -> },
+    private val onProxyStatus: (accountId: String, status: String) -> Unit = { _, _ -> },
 ) {
     companion object {
         const val MUSE_HOME_URL = "https://muse.ai/"
@@ -98,7 +102,67 @@ class ProfileWebViewPool(
         evictExcessWarmViews()
     }
 
+    /**
+     * Terapkan proxy akun yang sedang aktif ke WebView.
+     *
+     * Android hanya mengizinkan SATU proxy override per aplikasi
+     * (AndroidX ProxyController), bukan per WebView/profil. Jadi proxy
+     * mengikuti akun yang sedang dibuka: pindah akun = proxy diganti
+     * sesuai akun tujuan (atau dibersihkan bila akun itu tidak memakai
+     * proxy). WebView akun lain yang masih hangat di latar ikut proxy
+     * akun aktif sampai akun itu dibuka lagi.
+     */
+    fun applyProxyFor(account: AccountRecord) {
+        if (!WebViewFeature.isFeatureSupported(WebViewFeature.PROXY_OVERRIDE)) {
+            if (account.proxyEnabled) {
+                onProxyStatus(
+                    account.id,
+                    "Proxy tidak bisa diterapkan: WebView sistem terlalu lama " +
+                        "(butuh dukungan proxy override). Perbarui Android System WebView.",
+                )
+            }
+            return
+        }
+        val spec = if (account.proxyEnabled) ProxySpec.parse(account.proxyUrl) else null
+        val executor = java.util.concurrent.Executor { it.run() }
+        try {
+            if (spec == null) {
+                ProxyController.getInstance().clearProxyOverride(executor) {
+                    if (account.proxyEnabled && !account.proxyUrl.isNullOrBlank()) {
+                        onProxyStatus(
+                            account.id,
+                            "Proxy tidak valid, tidak diterapkan. Periksa format di menu Proxy/VPN.",
+                        )
+                    }
+                }
+            } else {
+                val config = ProxyConfig.Builder()
+                    .addProxyRule(spec.proxyRule())
+                    .addBypassRule("localhost")
+                    .addBypassRule("127.0.0.1")
+                    .build()
+                ProxyController.getInstance().setProxyOverride(config, executor) {
+                    onProxyStatus(
+                        account.id,
+                        "Proxy aktif untuk akun ini: ${spec.display()}",
+                    )
+                }
+            }
+        } catch (e: Exception) {
+            onProxyStatus(account.id, "Proxy gagal diterapkan: ${e.message}")
+        }
+    }
+
+    /** Terapkan ulang proxy akun aktif lalu muat ulang halamannya. */
+    fun refreshProxyAndReload(account: AccountRecord) {
+        applyProxyFor(account)
+        if (activeAccountId == account.id) {
+            warmViews[account.id]?.reload()
+        }
+    }
+
     fun showAccount(account: AccountRecord) {
+        applyProxyFor(getLatestAccount(account.id) ?: account)
         val prevId = activeAccountId
         if (!isMultiProfileSupported && prevId != account.id) {
             // Snapshot previous account's cookies (if any) and swap global CookieManager asynchronously
@@ -454,6 +518,24 @@ class ProfileWebViewPool(
         }
 
         wv.webViewClient = object : WebViewClient() {
+            override fun onReceivedHttpAuthRequest(
+                view: WebView?,
+                handler: android.webkit.HttpAuthHandler?,
+                host: String?,
+                realm: String?,
+            ) {
+                // Jawab tantangan auth proxy dengan kredensial proxy akun ini.
+                val fresh = getLatestAccount(account.id) ?: account
+                val spec = if (fresh.proxyEnabled) ProxySpec.parse(fresh.proxyUrl) else null
+                if (spec != null && spec.username.isNotEmpty() &&
+                    (host == null || host.equals(spec.host, ignoreCase = true))
+                ) {
+                    handler?.proceed(spec.username, spec.password)
+                } else {
+                    handler?.cancel()
+                }
+            }
+
             override fun shouldOverrideUrlLoading(view: WebView?, request: WebResourceRequest?): Boolean {
                 val uri = request?.url ?: return false
                 val scheme = uri.scheme?.lowercase() ?: ""
@@ -533,7 +615,24 @@ class ProfileWebViewPool(
         cm.setAcceptCookie(true)
         cm.setAcceptThirdPartyCookies(popup, true)
 
-        popup.webViewClient = WebViewClient()
+        popup.webViewClient = object : WebViewClient() {
+            override fun onReceivedHttpAuthRequest(
+                view: WebView?,
+                handler: android.webkit.HttpAuthHandler?,
+                host: String?,
+                realm: String?,
+            ) {
+                val fresh = getLatestAccount(account.id) ?: account
+                val spec = if (fresh.proxyEnabled) ProxySpec.parse(fresh.proxyUrl) else null
+                if (spec != null && spec.username.isNotEmpty() &&
+                    (host == null || host.equals(spec.host, ignoreCase = true))
+                ) {
+                    handler?.proceed(spec.username, spec.password)
+                } else {
+                    handler?.cancel()
+                }
+            }
+        }
         popup.webChromeClient = object : WebChromeClient() {
             override fun onCloseWindow(window: WebView?) {
                 dialog.dismiss()
