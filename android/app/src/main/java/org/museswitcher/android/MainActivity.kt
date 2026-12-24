@@ -40,6 +40,7 @@ import org.museswitcher.android.data.DesktopBackupCollections
 import org.museswitcher.android.data.PersistedAppState
 import org.museswitcher.android.data.ProxySpec
 import org.museswitcher.android.data.ProxyTester
+import org.museswitcher.android.data.ProxyVault
 import org.museswitcher.android.data.ReleaseUpdateInfo
 import org.museswitcher.android.data.WireGuardParser
 import org.museswitcher.android.data.WarpManager
@@ -309,7 +310,7 @@ class MainActivity : ComponentActivity() {
         enableEdgeToEdge()
 
         store = AccountStore(applicationContext)
-        appState = store.load()
+        appState = migrateLegacyProxySecrets(store.load())
         TunnelManager.onTunnelStateChanged = { keadaan ->
             if (keadaan == com.wireguard.android.backend.Tunnel.State.DOWN &&
                 vpnState.status == VpnRouteStatus.CONNECTED
@@ -453,6 +454,19 @@ class MainActivity : ComponentActivity() {
             android.content.pm.PackageManager.PERMISSION_GRANTED
         ) {
             requestPermissions(arrayOf(android.Manifest.permission.POST_NOTIFICATIONS), 1901)
+        }
+        // Android 8/9: izin storage supaya unduhan masuk folder Download publik.
+        if (android.os.Build.VERSION.SDK_INT <= 28 &&
+            checkSelfPermission(android.Manifest.permission.WRITE_EXTERNAL_STORAGE) !=
+            android.content.pm.PackageManager.PERMISSION_GRANTED
+        ) {
+            requestPermissions(
+                arrayOf(
+                    android.Manifest.permission.WRITE_EXTERNAL_STORAGE,
+                    android.Manifest.permission.READ_EXTERNAL_STORAGE,
+                ),
+                1902,
+            )
         }
         runCheckUpdate(manual = false)
 
@@ -881,11 +895,38 @@ class MainActivity : ComponentActivity() {
         showMessage("Akun “${account.alias}” dan wadahnya sudah dihapus")
     }
 
-    /** Simpan proxy per akun; bila akun itu aktif, terapkan + muat ulang. */
+    /** Migrasi proxy plaintext versi lama ke penyimpanan terenkripsi. */
+    private fun migrateLegacyProxySecrets(state: PersistedAppState): PersistedAppState {
+        var berubah = false
+        val accounts = state.accounts.map { acc ->
+            val legacy = acc.proxyUrl
+            if (!legacy.isNullOrBlank() && acc.proxyUrlEncrypted.isNullOrBlank()) {
+                val enc = ProxyVault.encrypt(legacy)
+                if (enc != null) {
+                    berubah = true
+                    acc.copy(proxyUrl = null, proxyUrlEncrypted = enc)
+                } else acc
+            } else if (!legacy.isNullOrBlank()) {
+                berubah = true
+                acc.copy(proxyUrl = null)
+            } else acc
+        }
+        val next = if (berubah) state.copy(accounts = accounts) else state
+        if (berubah) store.save(next)
+        return next
+    }
+
+    /** Simpan proxy per akun terenkripsi; bila akun itu aktif, terapkan + muat ulang. */
     private fun saveProxy(account: AccountRecord, url: String?, nyala: Boolean) {
+        val encrypted = url?.let { ProxyVault.encrypt(it) }
+        if (url != null && encrypted == null) {
+            showMessage("Gagal mengenkripsi proxy di KeyStore HP ini, proxy tidak disimpan.")
+            return
+        }
         mutateAccount(account.id) {
             it.copy(
-                proxyUrl = url,
+                proxyUrl = null,
+                proxyUrlEncrypted = encrypted,
                 proxyEnabled = nyala && url != null,
                 proxyStatus = when {
                     url == null -> "Proxy dihapus."
@@ -1022,7 +1063,7 @@ class MainActivity : ComponentActivity() {
                     tags = it.tags,
                     pinned = it.pinned,
                     timezone = it.timezone,
-                    proxyUrl = it.proxyUrl,
+                    proxyUrl = it.proxySpec()?.toUrl(),
                     createdAtMs = it.createdAtMs,
                     authState = if (it.authState == "ok") "authenticated" else it.authState,
                 )
@@ -1050,6 +1091,7 @@ class MainActivity : ComponentActivity() {
                 else -> "unknown"
             }
             val existing = byId[dto.id]
+            val importedProxyEncrypted = dto.proxyUrl?.let { ProxyVault.encrypt(it) }
             val merged = if (existing == null) {
                 added += 1
                 AccountRecord(
@@ -1060,7 +1102,8 @@ class MainActivity : ComponentActivity() {
                     tags = dto.tags,
                     pinned = dto.pinned,
                     timezone = dto.timezone,
-                    proxyUrl = dto.proxyUrl,
+                    proxyUrl = null,
+                    proxyUrlEncrypted = importedProxyEncrypted,
                     avatarColor = AVATAR_PALETTE[(byId.size) % AVATAR_PALETTE.size],
                     createdAtMs = dto.createdAtMs,
                     authState = normAuth,
@@ -1074,7 +1117,8 @@ class MainActivity : ComponentActivity() {
                     tags = dto.tags.ifEmpty { existing.tags },
                     pinned = dto.pinned,
                     timezone = dto.timezone ?: existing.timezone,
-                    proxyUrl = dto.proxyUrl ?: existing.proxyUrl,
+                    proxyUrl = null,
+                    proxyUrlEncrypted = importedProxyEncrypted ?: existing.proxyUrlEncrypted,
                     authState = if (normAuth != "unknown") normAuth else existing.authState,
                 )
             }
