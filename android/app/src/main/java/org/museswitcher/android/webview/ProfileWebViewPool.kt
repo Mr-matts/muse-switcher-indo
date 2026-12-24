@@ -59,6 +59,11 @@ class ProfileWebViewPool(
 ) {
     companion object {
         const val MUSE_HOME_URL = "https://muse.ai/"
+        private const val BLOCK_WEBRTC_JS =
+            "(function(){try{window.RTCPeerConnection=undefined;" +
+                "window.webkitRTCPeerConnection=undefined;window.RTCDataChannel=undefined;" +
+                "if(navigator.mediaDevices){navigator.mediaDevices.getUserMedia=" +
+                "function(){return Promise.reject(new Error('WebRTC diblokir'));};}}catch(e){}})();"
         private const val DESKTOP_CHROME_UA =
             "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36"
     }
@@ -105,36 +110,46 @@ class ProfileWebViewPool(
     }
 
     /**
-     * Terapkan proxy akun yang sedang aktif ke WebView.
+     * Terapkan proxy akun yang sedang aktif ke WebView, fail-closed.
      *
      * Android hanya mengizinkan SATU proxy override per aplikasi
      * (AndroidX ProxyController), bukan per WebView/profil. Jadi proxy
-     * mengikuti akun yang sedang dibuka: pindah akun = proxy diganti
-     * sesuai akun tujuan (atau dibersihkan bila akun itu tidak memakai
-     * proxy). WebView akun lain yang masih hangat di latar ikut proxy
-     * akun aktif sampai akun itu dibuka lagi.
+     * mengikuti akun yang sedang dibuka. [onReady] dipanggil sesudah
+     * override benar-benar terpasang/terhapus: halaman akun TIDAK
+     * dimuat sebelum itu, supaya tidak bocor lewat IP asli. Proxy
+     * nyala tapi tidak valid / WebView terlalu lama = onReady(false),
+     * akun diblokir, bukan jalan langsung.
      */
-    fun applyProxyFor(account: AccountRecord) {
+    fun applyProxyFor(account: AccountRecord, onReady: (Boolean) -> Unit = {}) {
+        val executor = java.util.concurrent.Executor { it.run() }
         if (!WebViewFeature.isFeatureSupported(WebViewFeature.PROXY_OVERRIDE)) {
             if (account.proxyEnabled) {
                 onProxyStatus(
                     account.id,
                     "Proxy tidak bisa diterapkan: WebView sistem terlalu lama " +
-                        "(butuh dukungan proxy override). Perbarui Android System WebView.",
+                        "(butuh dukungan proxy override). Akun diblokir (fail-closed), " +
+                        "perbarui Android System WebView.",
                 )
+                onReady(false)
+            } else {
+                onReady(true)
             }
             return
         }
-        val spec = if (account.proxyEnabled) ProxySpec.parse(account.proxyUrl) else null
-        val executor = java.util.concurrent.Executor { it.run() }
+        val spec = if (account.proxyEnabled) account.proxySpec() else null
         try {
             if (spec == null) {
                 ProxyController.getInstance().clearProxyOverride(executor) {
-                    if (account.proxyEnabled && !account.proxyUrl.isNullOrBlank()) {
+                    if (account.proxyEnabled) {
                         onProxyStatus(
                             account.id,
-                            "Proxy tidak valid, tidak diterapkan. Periksa format di menu Proxy/VPN.",
+                            "Proxy nyala tapi tidak valid/kosong. Akun diblokir " +
+                                "(fail-closed) supaya tidak bocor IP asli. " +
+                                "Periksa format di menu Proxy/VPN.",
                         )
+                        onReady(false)
+                    } else {
+                        onReady(true)
                     }
                 }
             } else {
@@ -148,27 +163,74 @@ class ProfileWebViewPool(
                         account.id,
                         "Proxy aktif untuk akun ini: ${spec.display()}",
                     )
+                    onReady(true)
                 }
             }
         } catch (e: Exception) {
-            onProxyStatus(account.id, "Proxy gagal diterapkan: ${e.message}")
+            onProxyStatus(account.id, "Proxy gagal diterapkan: ${e.message}. Akun diblokir (fail-closed).")
+            onReady(false)
         }
     }
 
-    /** Terapkan ulang proxy akun aktif lalu muat ulang halamannya. */
+    /** Terapkan ulang proxy akun aktif lalu muat ulang hanya bila aman. */
     fun refreshProxyAndReload(account: AccountRecord) {
-        applyProxyFor(account)
-        if (activeAccountId == account.id) {
-            warmViews[account.id]?.reload()
+        warmViews[account.id]?.stopLoading()
+        applyProxyFor(account) { aman ->
+            if (activeAccountId != account.id) return@applyProxyFor
+            if (aman) {
+                val wv = warmViews[account.id]
+                if (wv != null && wv.url.isNullOrBlank()) wv.loadUrl(MUSE_HOME_URL) else wv?.reload()
+            } else {
+                mountBlockedView(account)
+            }
         }
     }
 
     fun showAccount(account: AccountRecord) {
-        applyProxyFor(getLatestAccount(account.id) ?: account)
+        val fresh = getLatestAccount(account.id) ?: account
+        // Hentikan semua muatan dulu, pasang proxy akun tujuan, baru tampilkan.
+        for ((_, wv) in warmViews) {
+            wv.stopLoading()
+            wv.onPause()
+        }
+        applyProxyFor(fresh) { aman ->
+            if (!aman) {
+                activeAccountId = account.id
+                mountBlockedView(fresh)
+                return@applyProxyFor
+            }
+            showAccountAfterProxy(account)
+        }
+    }
+
+    private fun mountBlockedView(account: AccountRecord) {
+        val target = warmViews[account.id] ?: createWebViewForAccount(account).also { wv ->
+            warmViews[account.id] = wv
+            hostContainer.addView(
+                wv,
+                FrameLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                ),
+            )
+        }
+        target.stopLoading()
+        val html = "<html><body style='font-family:sans-serif;padding:24px'>" +
+            "<h2>Proxy belum aman</h2><p>Proxy akun ini nyala tapi belum bisa " +
+            "diterapkan, jadi halaman tidak dimuat supaya IP asli tidak bocor " +
+            "(fail-closed). Periksa menu Proxy/VPN, tes proxy sampai IP keluar " +
+            "benar, lalu buka akun ini lagi.</p></body></html>"
+        target.loadDataWithBaseURL(null, html, "text/html", "UTF-8", null)
+        for ((id, wv) in warmViews) {
+            wv.visibility = if (id == account.id) View.VISIBLE else View.GONE
+            if (id == account.id) wv.onResume() else wv.onPause()
+        }
+        onToast("Proxy belum aman, akun diblokir (fail-closed)")
+    }
+
+    private fun showAccountAfterProxy(account: AccountRecord) {
         val prevId = activeAccountId
         if (!isMultiProfileSupported && prevId != account.id) {
-            // Snapshot previous account's cookies (if any) and swap global CookieManager asynchronously
-            // INSIDE removeAllCookies callback (also handles prevId == null on fresh import/delete).
             if (prevId != null) {
                 val prevStub = AccountRecord(id = prevId, alias = "")
                 fallbackCookiesByAccount[prevId] = exportCookiesFromProfile(prevStub)
@@ -191,7 +253,6 @@ class ProfileWebViewPool(
             }
             return
         }
-
         activeAccountId = account.id
         mountAndShowAccountView(account)
     }
@@ -209,6 +270,9 @@ class ProfileWebViewPool(
             wv.loadUrl(MUSE_HOME_URL)
         }
 
+        if (target.url.isNullOrBlank() || target.url!!.startsWith("data:")) {
+            target.loadUrl(MUSE_HOME_URL)
+        }
         for ((id, wv) in warmViews) {
             if (id == account.id) {
                 wv.visibility = View.VISIBLE
@@ -525,6 +589,12 @@ class ProfileWebViewPool(
         // (guard __museAndroidBridgeInit mencegah dobel).
         if (WebViewFeature.isFeatureSupported(WebViewFeature.DOCUMENT_START_SCRIPT)) {
             try {
+                // WebRTC tidak lewat proxy WebView dan bisa membocorkan IP asli.
+                WebViewCompat.addDocumentStartJavaScript(
+                    wv,
+                    BLOCK_WEBRTC_JS,
+                    setOf("https://muse.ai", "https://*.muse.ai"),
+                )
                 WebViewCompat.addDocumentStartJavaScript(
                     wv,
                     bridgeScript,
@@ -543,7 +613,7 @@ class ProfileWebViewPool(
             ) {
                 // Jawab tantangan auth proxy dengan kredensial proxy akun ini.
                 val fresh = getLatestAccount(account.id) ?: account
-                val spec = if (fresh.proxyEnabled) ProxySpec.parse(fresh.proxyUrl) else null
+                val spec = if (fresh.proxyEnabled) fresh.proxySpec() else null
                 if (spec != null && spec.username.isNotEmpty() &&
                     (host == null || host.equals(spec.host, ignoreCase = true))
                 ) {
@@ -578,6 +648,7 @@ class ProfileWebViewPool(
                     val host = Uri.parse(url).host?.lowercase() ?: ""
                     if (host == "muse.ai" || host.endsWith(".muse.ai")) {
                         val fresh = getLatestAccount(account.id) ?: account
+                        target.evaluateJavascript(BLOCK_WEBRTC_JS, null)
                         injectTimezoneAndBridge(target, fresh)
                     }
                 }
@@ -640,7 +711,7 @@ class ProfileWebViewPool(
                 realm: String?,
             ) {
                 val fresh = getLatestAccount(account.id) ?: account
-                val spec = if (fresh.proxyEnabled) ProxySpec.parse(fresh.proxyUrl) else null
+                val spec = if (fresh.proxyEnabled) fresh.proxySpec() else null
                 if (spec != null && spec.username.isNotEmpty() &&
                     (host == null || host.equals(spec.host, ignoreCase = true))
                 ) {
@@ -749,11 +820,18 @@ class ProfileWebViewPool(
                 .setMimeType(mimetype)
                 .addRequestHeader("User-Agent", userAgent)
                 .setNotificationVisibility(DownloadManager.Request.VISIBILITY_VISIBLE_NOTIFY_COMPLETED)
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                req.setDestinationInExternalPublicDir(Environment.DIRECTORY_DOWNLOADS, fileName)
-            } else {
-                req.setDestinationInExternalFilesDir(context, Environment.DIRECTORY_DOWNLOADS, fileName)
+            // Folder Download publik di semua versi (Android 8/9 butuh izin
+            // storage yang diminta saat aplikasi dibuka), terlihat file manager.
+            if (Build.VERSION.SDK_INT <= 28 &&
+                context.checkSelfPermission(android.Manifest.permission.WRITE_EXTERNAL_STORAGE) !=
+                android.content.pm.PackageManager.PERMISSION_GRANTED
+            ) {
+                onToast("Izinkan akses Penyimpanan dulu supaya unduhan masuk folder Download")
+                return
             }
+            req.setDestinationInExternalPublicDir(Environment.DIRECTORY_DOWNLOADS, fileName)
+            req.setAllowedOverMetered(true)
+            req.setAllowedOverRoaming(true)
             cookieManagerFor(account).getCookie(url)?.let { req.addRequestHeader("Cookie", it) }
             dm.enqueue(req)
             onToast("Mulai mengunduh: $fileName")
