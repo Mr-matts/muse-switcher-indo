@@ -1,10 +1,10 @@
-name: Build Android Client
+name: Build Android Client (10 clone)
 
 on:
   workflow_dispatch:
     inputs:
       release_tag:
-        description: "Optional existing GitHub Release tag (e.g. v1.9.1) to attach the Android APK to"
+        description: "Optional existing GitHub Release tag to attach APKs to (leave empty = artifact only)"
         required: false
         default: ""
   push:
@@ -15,23 +15,47 @@ permissions:
   contents: write
 
 jobs:
-  build-android:
+  test:
     runs-on: ubuntu-latest
     steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
-
-      - name: Setup JDK 17
-        uses: actions/setup-java@v4
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
         with:
           distribution: temurin
           java-version: "17"
-
-      - name: Setup Gradle
-        uses: gradle/actions/setup-gradle@v4
+      - uses: gradle/actions/setup-gradle@v4
         with:
           gradle-version: "8.11.1"
+      - name: Run Android unit tests
+        working-directory: android
+        run: gradle --no-daemon testDebugUnitTest
 
+  build-android:
+    needs: test
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { clone: 1,  app_id: "org.museswitcher.android",   label: "Muse Switcher 1" }
+          - { clone: 2,  app_id: "org.museswitcher.android2",  label: "Muse Switcher 2" }
+          - { clone: 3,  app_id: "org.museswitcher.android3",  label: "Muse Switcher 3" }
+          - { clone: 4,  app_id: "org.museswitcher.android4",  label: "Muse Switcher 4" }
+          - { clone: 5,  app_id: "org.museswitcher.android5",  label: "Muse Switcher 5" }
+          - { clone: 6,  app_id: "org.museswitcher.android6",  label: "Muse Switcher 6" }
+          - { clone: 7,  app_id: "org.museswitcher.android7",  label: "Muse Switcher 7" }
+          - { clone: 8,  app_id: "org.museswitcher.android8",  label: "Muse Switcher 8" }
+          - { clone: 9,  app_id: "org.museswitcher.android9",  label: "Muse Switcher 9" }
+          - { clone: 10, app_id: "org.museswitcher.android10", label: "Muse Switcher 10" }
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "8.11.1"
       - name: Resolve version metadata
         id: ver
         run: |
@@ -40,8 +64,6 @@ jobs:
           CODE=$(( ${MAJ:-1} * 10000 + ${MIN:-0} * 100 + ${PAT:-0} ))
           echo "version_name=$VER" >> "$GITHUB_OUTPUT"
           echo "version_code=$CODE" >> "$GITHUB_OUTPUT"
-          echo "Resolved Android version: $VER (code $CODE)"
-
       - name: Decode release keystore (if configured)
         env:
           ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
@@ -50,70 +72,49 @@ jobs:
             echo "$ANDROID_KEYSTORE_BASE64" | base64 -d > "$RUNNER_TEMP/release.jks"
             echo "ANDROID_KEYSTORE_PATH=$RUNNER_TEMP/release.jks" >> "$GITHUB_ENV"
           fi
-
-      - name: Run Android unit tests
-        working-directory: android
-        run: gradle --no-daemon testDebugUnitTest
-
-      - name: Build Android APK
+      - name: Build clone ${{ matrix.clone }} APK
         working-directory: android
         env:
           ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
           ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
           ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
-        run: gradle --no-daemon -PappVersionName="${{ steps.ver.outputs.version_name }}" -PappVersionCode="${{ steps.ver.outputs.version_code }}" assembleRelease
-
-      - name: Package standardized APK & SHA-256
+        run: >-
+          gradle --no-daemon
+          -PappVersionName="${{ steps.ver.outputs.version_name }}"
+          -PappVersionCode="${{ steps.ver.outputs.version_code }}"
+          -PappApplicationId="${{ matrix.app_id }}"
+          -PappLabel="${{ matrix.label }}"
+          -PappCloneLabel="${{ matrix.clone }}"
+          assembleRelease
+      - name: Package clone APK and SHA-256
         run: |
           mkdir -p dist-android
           APK=$(find android/app/build/outputs/apk/release -name "*.apk" | head -n 1)
-          if [ -z "$APK" ]; then
-            echo "APK not found!"
-            exit 1
-          fi
-          OUT="dist-android/Muse-Switcher-${{ steps.ver.outputs.version_name }}-Android.apk"
+          test -n "$APK"
+          OUT="dist-android/Muse-Switcher-Clone${{ matrix.clone }}-${{ steps.ver.outputs.version_name }}-Android.apk"
           cp "$APK" "$OUT"
           (cd dist-android && sha256sum "$(basename "$OUT")" > "$(basename "$OUT").sha256")
           ls -lh dist-android/
-          cat "$OUT.sha256"
-
-      - name: Upload Android APK artifact
-        uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v4
         with:
-          name: muse-switcher-android-apk
+          name: muse-switcher-clone${{ matrix.clone }}-apk
           path: dist-android/*
           if-no-files-found: error
-
-      - name: Upload to GitHub Release (if release exists, including draft)
+      - name: Upload to GitHub Release (only when a tag is given)
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           TAG=""
-          if [ "${{ github.ref_type }}" = "tag" ]; then
-            TAG="${{ github.ref_name }}"
-          elif [ -n "${{ inputs.release_tag }}" ]; then
-            TAG="${{ inputs.release_tag }}"
-          fi
-          if [ -z "$TAG" ]; then
-            echo "No release tag specified; skipping release upload."
-            exit 0
-          fi
+          if [ "${{ github.ref_type }}" = "tag" ]; then TAG="${{ github.ref_name }}";
+          elif [ -n "${{ inputs.release_tag }}" ]; then TAG="${{ inputs.release_tag }}"; fi
+          if [ -z "$TAG" ]; then echo "No release tag; artifact only."; exit 0; fi
           REL_ID=$(gh api "repos/${{ github.repository }}/releases?per_page=100" --jq ".[] | select(.tag_name == \"$TAG\") | .id" | head -n 1)
-          if [ -z "$REL_ID" ]; then
-            echo "Release $TAG does not exist yet (not even as draft); skipping release upload."
-            exit 0
-          fi
-          echo "Found release $TAG (id=$REL_ID), uploading Android assets..."
+          if [ -z "$REL_ID" ]; then echo "Release $TAG does not exist; skipping."; exit 0; fi
           for FILE in dist-android/*.apk dist-android/*.sha256; do
             NAME=$(basename "$FILE")
             ENC_NAME=$(node -e "console.log(encodeURIComponent(process.argv[1]))" "$NAME")
             OLD_ID=$(gh api "repos/${{ github.repository }}/releases/$REL_ID/assets" --jq ".[] | select(.name == \"$NAME\") | .id" | head -n 1)
-            if [ -n "$OLD_ID" ]; then
-              gh api -X DELETE "repos/${{ github.repository }}/releases/assets/$OLD_ID" >/dev/null || true
-            fi
-            gh api -X POST \
-              -H "Content-Type: application/octet-stream" \
-              "https://uploads.github.com/repos/${{ github.repository }}/releases/$REL_ID/assets?name=$ENC_NAME" \
-              --input "$FILE" >/dev/null
-            echo "Uploaded $NAME to release $TAG"
+            if [ -n "$OLD_ID" ]; then gh api -X DELETE "repos/${{ github.repository }}/releases/assets/$OLD_ID" >/dev/null || true; fi
+            gh api -X POST -H "Content-Type: application/octet-stream" "https://uploads.github.com/repos/${{ github.repository }}/releases/$REL_ID/assets?name=$ENC_NAME" --input "$FILE" >/dev/null
+            echo "Uploaded $NAME"
           done
