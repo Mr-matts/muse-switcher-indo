@@ -33,7 +33,10 @@ data class AccountRecord(
     val tags: List<String> = emptyList(),
     val pinned: Boolean = false,
     val timezone: String? = null,
+    /** Legacy plaintext (versi lama); dimigrasi ke proxyUrlEncrypted saat aplikasi dibuka. */
     val proxyUrl: String? = null,
+    /** URL proxy lengkap (termasuk password) terenkripsi Android KeyStore AES-GCM. */
+    val proxyUrlEncrypted: String? = null,
     /** Proxy per akun nyala/mati; diterapkan saat akun ini aktif. */
     val proxyEnabled: Boolean = false,
     /** Status proxy terakhir (diterapkan/tes/gagal + sebab). */
@@ -72,6 +75,12 @@ data class AccountRecord(
         val clean = id.replace(Regex("[^a-zA-Z0-9_-]"), "_")
         return "muse_acc_$clean"
     }
+
+    fun hasProxy(): Boolean = !proxyUrlEncrypted.isNullOrBlank() || !proxyUrl.isNullOrBlank()
+
+    /** Spec proxy dari penyimpanan terenkripsi (fallback legacy plaintext). */
+    fun proxySpec(): ProxySpec? =
+        ProxySpec.parse(proxyUrlEncrypted?.let { ProxyVault.decrypt(it) } ?: proxyUrl)
 }
 
 @Serializable
