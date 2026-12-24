@@ -906,7 +906,7 @@ private fun buildAccountSubtitle(acc: AccountRecord): String {
     acc.quota?.remainingPercent?.let { sisa ->
         parts.add("Sisa $sisa%" + (acc.quota.resetText?.let { " · " + it } ?: ""))
     }
-    if (acc.proxyEnabled && !acc.proxyUrl.isNullOrBlank()) {
+    if (acc.proxyEnabled && acc.hasProxy()) {
         parts.add("Proxy nyala")
     }
     if (parts.isEmpty() && !acc.email.isNullOrBlank()) {
