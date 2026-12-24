@@ -26,6 +26,10 @@ android {
         versionCode = appVersionCode
         versionName = appVersionName
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
+        // Universal untuk HP lama 32-bit (armeabi-v7a, Android 8) + 64-bit.
+        ndk {
+            abiFilters += listOf("armeabi-v7a", "arm64-v8a", "x86", "x86_64")
+        }
     }
 
     val keystorePath = System.getenv("ANDROID_KEYSTORE_PATH")
