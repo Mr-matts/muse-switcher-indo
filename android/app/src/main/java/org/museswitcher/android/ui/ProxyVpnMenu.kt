@@ -69,8 +69,8 @@ fun ProxyVpnMenuDialog(
         mutableStateOf(activeAccountId ?: accounts.firstOrNull()?.id)
     }
     val selected = accounts.firstOrNull { it.id == selectedId } ?: accounts.firstOrNull()
-    val specAwal = remember(selected?.id, selected?.proxyUrl) {
-        ProxySpec.parse(selected?.proxyUrl)
+    val specAwal = remember(selected?.id, selected?.proxyUrlEncrypted, selected?.proxyUrl) {
+        selected?.proxySpec()
     }
     var jenis by remember(selected?.id) { mutableStateOf(specAwal?.scheme ?: "http") }
     var host by remember(selected?.id) { mutableStateOf(specAwal?.host ?: "") }
@@ -192,7 +192,7 @@ fun ProxyVpnMenuDialog(
                             label = {
                                 Text(
                                     acc.alias + when {
-                                        acc.proxyEnabled && !acc.proxyUrl.isNullOrBlank() ->
+                                        acc.proxyEnabled && acc.hasProxy() ->
                                             " · proxy nyala"
                                         !acc.wireGuardEndpoint.isNullOrBlank() ->
                                             " · WireGuard tersimpan"
@@ -216,9 +216,11 @@ fun ProxyVpnMenuDialog(
                 )
                 Spacer(Modifier.height(4.dp))
                 Text(
-                    text = "Proxy dipakai WebView saat akun ini yang sedang dibuka. " +
+                    text = "Proxy residential per akun, tersimpan terenkripsi di HP ini. " +
+                        "Proxy dipakai WebView saat akun ini yang sedang dibuka. " +
                         "Pindah akun, proxy ikut ganti sesuai akun tujuan (aturan Android: " +
-                        "satu proxy per aplikasi). Akun tanpa proxy berjalan langsung.",
+                        "satu proxy per aplikasi). Fail-closed: proxy nyala tapi tidak valid/mati, " +
+                        "akun tidak dimuat lewat IP asli. Akun tanpa proxy berjalan langsung.",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
